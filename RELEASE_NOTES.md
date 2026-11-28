@@ -4,6 +4,13 @@ The section matching the tag being built becomes the body of the GitHub release.
 Add a new `## vX.Y.Z` heading before tagging; a tag with no section here still
 releases, it just carries the generated changelog alone.
 
+## v0.4.1
+
+**The elapsed timer no longer restarts with every message in T3 Code.** Claude Code
+under T3 ends its session after each turn, so the card counted from zero on every
+message. A T3 thread now keeps its start time across turns, and across runs of
+providers without hooks, until it has been quiet for 15 minutes.
+
 ## v0.4.0
 
 **T3 Code support.** Agents running inside T3 Code show with the T3 logo and the
