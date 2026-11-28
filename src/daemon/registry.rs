@@ -49,11 +49,19 @@ const SWITCH_MARGIN: Duration = Duration::from_secs(10);
 /// opposed to sessions an agent's hooks told us about.
 const T3_PREFIX: &str = "t3:";
 
+/// How long a T3 thread may sit between two turns and still count as the same stretch
+/// of work. Claude Code under T3 ends its session after every turn, so without this the
+/// elapsed timer went back to zero with each message.
+const T3_STRETCH_GAP: Duration = Duration::from_secs(15 * 60);
+
 #[derive(Default)]
 pub struct Registry {
     sessions: HashMap<String, Session>,
     /// Session the card is currently describing, so the choice is stable across ticks.
     primary: Option<String>,
+    /// When each recently ended T3 thread started working, and when it was last seen,
+    /// so its next session picks the timer up where the previous one left it.
+    t3_stretches: HashMap<String, (u64, Instant)>,
 }
 
 impl Registry {
@@ -61,7 +69,9 @@ impl Registry {
         let now = Instant::now();
         match event.kind {
             EventKind::SessionEnd => {
-                self.sessions.remove(&event.session_id);
+                if let Some(ended) = self.sessions.remove(&event.session_id) {
+                    self.remember_stretch(&ended);
+                }
                 if self.primary.as_deref() == Some(event.session_id.as_str()) {
                     self.primary = None;
                 }
@@ -77,12 +87,14 @@ impl Registry {
                 // thread the stand-in built from that list goes, and the card follows.
                 if let Some(thread) = &event.t3_thread {
                     let stand_in = format!("{T3_PREFIX}{thread}");
-                    if self.sessions.remove(&stand_in).is_some()
-                        && self.primary.as_deref() == Some(stand_in.as_str())
-                    {
-                        self.primary = Some(event.session_id.clone());
+                    if let Some(replaced) = self.sessions.remove(&stand_in) {
+                        self.remember_stretch(&replaced);
+                        if self.primary.as_deref() == Some(stand_in.as_str()) {
+                            self.primary = Some(event.session_id.clone());
+                        }
                     }
                 }
+                let started_unix = self.stretch_start(event.t3_thread.as_deref());
                 let activity = match event.kind {
                     EventKind::Activity(a) => a,
                     _ => Activity::Starting,
@@ -99,7 +111,7 @@ impl Registry {
                         tty: event.tty.clone(),
                         t3_thread: None,
                         title: None,
-                        started_unix: unix_now(),
+                        started_unix,
                         started: now,
                         last_seen: now,
                     });
@@ -156,8 +168,17 @@ impl Registry {
             .filter(|t| !hooked.contains(&t.id))
             .map(|t| format!("{T3_PREFIX}{}", t.id))
             .collect();
-        self.sessions
-            .retain(|id, _| !id.starts_with(T3_PREFIX) || wanted.contains(id));
+        let stopped: Vec<String> = self
+            .sessions
+            .keys()
+            .filter(|id| id.starts_with(T3_PREFIX) && !wanted.contains(*id))
+            .cloned()
+            .collect();
+        for id in stopped {
+            if let Some(session) = self.sessions.remove(&id) {
+                self.remember_stretch(&session);
+            }
+        }
         if self
             .primary
             .as_ref()
@@ -167,6 +188,7 @@ impl Registry {
         }
 
         for thread in threads.iter().filter(|t| !hooked.contains(&t.id)) {
+            let started_unix = self.stretch_start(Some(&thread.id));
             let entry = self
                 .sessions
                 .entry(format!("{T3_PREFIX}{}", thread.id))
@@ -179,7 +201,7 @@ impl Registry {
                     tty: None,
                     t3_thread: Some(thread.id.clone()),
                     title: None,
-                    started_unix: unix_now(),
+                    started_unix,
                     started: now,
                     last_seen: now,
                 });
@@ -216,8 +238,26 @@ impl Registry {
     }
 
     /// Drop sessions whose agent died without firing `SessionEnd`.
+    /// Note when a T3 session's work began, as it leaves the registry.
+    fn remember_stretch(&mut self, session: &Session) {
+        if let Some(thread) = &session.t3_thread {
+            self.t3_stretches
+                .insert(thread.clone(), (session.started_unix, session.last_seen));
+        }
+    }
+
+    /// Start time for a new session: the stretch its T3 thread is still in, or now.
+    fn stretch_start(&self, thread: Option<&str>) -> u64 {
+        thread
+            .and_then(|id| self.t3_stretches.get(id))
+            .filter(|(_, last_seen)| last_seen.elapsed() < T3_STRETCH_GAP)
+            .map_or_else(unix_now, |(started, _)| *started)
+    }
+
     pub fn expire(&mut self, idle_timeout: Duration) -> usize {
         let now = Instant::now();
+        self.t3_stretches
+            .retain(|_, (_, last_seen)| now.duration_since(*last_seen) < T3_STRETCH_GAP);
         let before = self.sessions.len();
         // T3's stand-ins are removed by `sync_t3` as soon as their thread stops; a long
         // run with no state change must not time out underneath it.
@@ -643,5 +683,56 @@ mod tests {
         ));
         let snap = r.snapshot_focused(Some(&FocusHint::T3)).unwrap();
         assert_eq!(snap.primary.provider, Provider::Antigravity);
+    }
+
+    #[test]
+    fn a_new_turn_in_the_same_t3_thread_keeps_the_timer() {
+        let mut r = Registry::default();
+        let turn = |id: &str| HookEvent {
+            t3_thread: Some("x".into()),
+            ..ev(id, EventKind::SessionStart)
+        };
+        r.apply(turn("first-turn"));
+        r.sessions.get_mut("first-turn").unwrap().started_unix -= 600;
+        let started = r.snapshot().unwrap().primary.started_unix;
+        r.apply(HookEvent {
+            t3_thread: Some("x".into()),
+            ..ev("first-turn", EventKind::SessionEnd)
+        });
+
+        r.apply(turn("second-turn"));
+        assert_eq!(r.snapshot().unwrap().primary.started_unix, started);
+
+        // A different thread starts its own clock.
+        r.apply(HookEvent {
+            t3_thread: Some("y".into()),
+            ..ev("other", EventKind::SessionStart)
+        });
+        assert!(r.sessions["other"].started_unix > started);
+    }
+
+    #[test]
+    fn a_t3_provider_without_hooks_keeps_its_timer_between_runs() {
+        let mut r = Registry::default();
+        r.sync_t3(&[thread("x", Provider::Antigravity)]);
+        r.sessions.get_mut("t3:x").unwrap().started_unix -= 600;
+        let started = r.sessions["t3:x"].started_unix;
+
+        r.sync_t3(&[]);
+        r.sync_t3(&[thread("x", Provider::Antigravity)]);
+        assert_eq!(r.snapshot().unwrap().primary.started_unix, started);
+    }
+
+    #[test]
+    fn a_long_break_starts_a_new_stretch() {
+        let mut r = Registry::default();
+        r.sync_t3(&[thread("x", Provider::Antigravity)]);
+        r.sessions.get_mut("t3:x").unwrap().started_unix -= 600;
+        let started = r.sessions["t3:x"].started_unix;
+        r.sync_t3(&[]);
+        r.t3_stretches.get_mut("x").unwrap().1 -= T3_STRETCH_GAP * 2;
+
+        r.sync_t3(&[thread("x", Provider::Antigravity)]);
+        assert!(r.sessions["t3:x"].started_unix > started);
     }
 }
