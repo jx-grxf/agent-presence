@@ -11,7 +11,7 @@ use crate::config::{Config, ConfigButton, Detail};
 use crate::daemon::presence;
 use crate::daemon::registry::Session;
 use crate::daemon::registry::Snapshot;
-use crate::event::{Activity, Agent};
+use crate::event::{Activity, Provider};
 use crate::ipc;
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -52,6 +52,7 @@ enum Field {
     Enabled,
     FollowFocus,
     IdleTimeout,
+    T3Code,
     Buttons,
     UpdateCheck,
     AutoUpdate,
@@ -59,13 +60,14 @@ enum Field {
 }
 
 impl Field {
-    const ALL: [Field; 10] = [
+    const ALL: [Field; 11] = [
         Field::Detail,
         Field::HiddenPaths,
         Field::ShowModel,
         Field::Enabled,
         Field::FollowFocus,
         Field::IdleTimeout,
+        Field::T3Code,
         Field::Buttons,
         Field::UpdateCheck,
         Field::AutoUpdate,
@@ -75,7 +77,9 @@ impl Field {
     fn section(self) -> Section {
         match self {
             Field::Detail | Field::HiddenPaths | Field::ShowModel => Section::Privacy,
-            Field::Enabled | Field::FollowFocus | Field::IdleTimeout => Section::Behaviour,
+            Field::Enabled | Field::FollowFocus | Field::IdleTimeout | Field::T3Code => {
+                Section::Behaviour
+            }
             Field::Buttons => Section::Card,
             Field::UpdateCheck | Field::AutoUpdate | Field::ClientId => Section::Advanced,
         }
@@ -90,6 +94,7 @@ impl Field {
             Field::UpdateCheck => "Update check",
             Field::AutoUpdate => "Auto update",
             Field::IdleTimeout => "Idle timeout",
+            Field::T3Code => "T3 Code",
             Field::HiddenPaths => "Hidden paths",
             Field::Buttons => "Link buttons",
             Field::ClientId => "Application ID",
@@ -105,6 +110,7 @@ impl Field {
             Field::UpdateCheck => "Ask GitHub once a day whether a newer release exists.",
             Field::AutoUpdate => "Install it too, once no session is live. Never self-overwrites.",
             Field::IdleTimeout => "Drop sessions silent this long. Accepts 30s, 15m, 2h.",
+            Field::T3Code => "Show agents in T3 Code, also those without hooks. Adds a login item.",
             Field::HiddenPaths => "Globs always forced to generic. Comma separated, ~ expands.",
             Field::Buttons => "Up to two links on the card. Label|https://url, comma separated.",
             Field::ClientId => "Your own Discord application. Empty uses the bundled one.",
@@ -324,6 +330,11 @@ fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
         }
         KeyCode::Char('s') => match app.config.save() {
             Ok(()) => {
+                if app.original.t3_code != app.config.t3_code {
+                    if let Err(e) = apply_t3(app.config.t3_code) {
+                        app.error = Some(format!("T3 Code: {e:#}"));
+                    }
+                }
                 app.original = app.config.clone();
                 app.mode = Mode::Saved(Instant::now());
             }
@@ -343,6 +354,19 @@ fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
     }
 }
 
+/// Set up or tear down what T3 support needs beyond the setting itself: the login item
+/// and the read-only token. A machine without T3 gets the setting and nothing else.
+fn apply_t3(on: bool) -> Result<()> {
+    if on {
+        if crate::t3::is_installed() {
+            crate::t3::switch_on()?;
+        }
+    } else {
+        crate::t3::switch_off()?;
+    }
+    Ok(())
+}
+
 fn toggle(config: &mut Config, field: Field, backwards: bool) {
     match field {
         Field::Detail => {
@@ -360,6 +384,7 @@ fn toggle(config: &mut Config, field: Field, backwards: bool) {
         Field::Enabled => config.enabled = !config.enabled,
         Field::UpdateCheck => config.update_check = !config.update_check,
         Field::AutoUpdate => config.auto_update = !config.auto_update,
+        Field::T3Code => config.t3_code = !config.t3_code,
         // The text fields, which Enter opens an editor for instead.
         _ => {}
     }
@@ -469,6 +494,7 @@ fn value_of(config: &Config, field: Field) -> String {
         Field::UpdateCheck => onoff(config.update_check),
         Field::AutoUpdate => onoff(config.auto_update),
         Field::Enabled => onoff(config.enabled),
+        Field::T3Code => onoff(config.t3_code),
         Field::IdleTimeout => crate::config::humanize(config.idle_timeout),
         Field::HiddenPaths => {
             if config.hidden_paths.is_empty() {
@@ -503,12 +529,14 @@ pub fn preview_card(config: &Config) -> (String, String) {
     let now = Instant::now();
     let snapshot = Snapshot {
         primary: Session {
-            agent: Agent::Claude,
+            provider: Provider::Claude,
             activity: Activity::Editing,
             cwd: Some(cwd),
             model: Some("claude-opus-4-8".into()),
             target: Some("main.rs".into()),
             tty: None,
+            t3_thread: None,
+            title: None,
             started_unix: 0,
             started: now,
             last_seen: now,

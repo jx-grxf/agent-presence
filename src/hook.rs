@@ -31,6 +31,11 @@ async fn try_run(agent: Agent) -> Result<()> {
     // The agent inherits the terminal we are running under, so our own controlling
     // terminal identifies the window the session lives in.
     event.tty = controlling_tty();
+    // Neither agent knows it runs inside T3 Code, but T3 sets this for the process it
+    // starts and the hook inherits it. Whether to act on it is the daemon's call.
+    event.t3_thread = std::env::var("T3CODE_THREAD_ID")
+        .ok()
+        .filter(|id| !id.trim().is_empty());
 
     let socket = config::control_socket_path();
     let deadline = ipc::HOOK_TIMEOUT;

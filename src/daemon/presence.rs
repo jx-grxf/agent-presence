@@ -14,14 +14,37 @@ use std::path::Path;
 pub fn build(snapshot: &Snapshot, config: &Config, hidden: &GlobSet) -> discord::Activity {
     let session = &snapshot.primary;
     let detail = effective_detail(session.cwd.as_deref(), config, hidden);
+    let in_t3 = config.t3_code && session.t3_thread.is_some();
+    let provider = session.provider;
 
     // Line 1: who is working, and on what (if allowed).
-    let details = match (detail, project_label(session.cwd.as_deref())) {
-        (Detail::Generic, _) | (_, None) => session.agent.label().to_string(),
-        (_, Some(project)) => match git_branch(session.cwd.as_deref()) {
+    let who = if in_t3 {
+        format!("{T3_LABEL} · {}", provider.label())
+    } else {
+        provider.label().to_string()
+    };
+    let project = match (detail, project_label(session.cwd.as_deref())) {
+        (Detail::Generic, _) | (_, None) => None,
+        (_, Some(project)) => Some(match git_branch(session.cwd.as_deref()) {
             Some(branch) => format!("{project} · {branch}"),
             None => project,
+        }),
+    };
+    // A thread title is the user's own words about the work, so it waits for `full`,
+    // the level that already publishes file names. It replaces the branch, which in T3
+    // is usually generated from the very same title.
+    let title = session
+        .title
+        .as_deref()
+        .filter(|_| in_t3 && detail == Detail::Full)
+        .map(|t| t.chars().take(60).collect::<String>());
+    let details = match (project, title) {
+        (_, Some(title)) => match project_label(session.cwd.as_deref()) {
+            Some(name) => format!("{name} · {title}"),
+            None => title,
         },
+        (Some(project), None) => project,
+        (None, None) => who,
     };
 
     // Line 2: what it is doing, plus context that survives the filter.
@@ -47,11 +70,20 @@ pub fn build(snapshot: &Snapshot, config: &Config, hidden: &GlobSet) -> discord:
         timestamps: Some(Timestamps {
             start: Some(snapshot.oldest_start_unix),
         }),
-        assets: Some(Assets {
-            large_image: Some(session.agent.asset_key().to_string()),
-            large_text: Some(session.agent.label().to_string()),
-            small_image: None,
-            small_text: None,
+        assets: Some(if in_t3 {
+            Assets {
+                large_image: Some(T3_ASSET.to_string()),
+                large_text: Some(T3_LABEL.to_string()),
+                small_image: provider.asset_key().map(str::to_string),
+                small_text: Some(provider.label().to_string()),
+            }
+        } else {
+            Assets {
+                large_image: provider.asset_key().map(str::to_string),
+                large_text: Some(provider.label().to_string()),
+                small_image: None,
+                small_text: None,
+            }
         }),
         buttons: (!config.buttons.is_empty()).then(|| {
             config
@@ -66,6 +98,10 @@ pub fn build(snapshot: &Snapshot, config: &Config, hidden: &GlobSet) -> discord:
         }),
     }
 }
+
+const T3_LABEL: &str = "T3 Code";
+/// Art-asset key of the T3 Code logo in the Discord application.
+const T3_ASSET: &str = "t3";
 
 /// A hidden path is forced back to `Generic` no matter what `detail` says.
 fn effective_detail(cwd: Option<&str>, config: &Config, hidden: &GlobSet) -> Detail {
@@ -142,7 +178,7 @@ fn pretty_model(raw: &str) -> String {
 mod tests {
     use super::*;
     use crate::daemon::registry::Session;
-    use crate::event::{Activity, Agent};
+    use crate::event::{Activity, Provider};
     use std::time::Instant;
 
     /// The matcher the daemon would have compiled for this config.
@@ -154,12 +190,14 @@ mod tests {
         let now = Instant::now();
         Snapshot {
             primary: Session {
-                agent: Agent::Claude,
+                provider: Provider::Claude,
                 activity: Activity::Editing,
                 cwd: Some(cwd.into()),
                 model: Some("claude-opus-4-8".into()),
                 target: Some("main.rs".into()),
                 tty: None,
+                t3_thread: None,
+                title: None,
                 started_unix: 1000,
                 started: now,
                 last_seen: now,
@@ -258,5 +296,88 @@ mod tests {
         };
         let a = build(&snapshot("/Users/me/repo", 0), &config, &hidden(&config));
         assert_eq!(a.state.as_deref(), Some("Editing code"));
+    }
+
+    /// A session inside T3, as the registry would hold it.
+    fn in_t3(cwd: &str, provider: Provider) -> Snapshot {
+        let mut snap = snapshot(cwd, 0);
+        snap.primary.provider = provider;
+        snap.primary.t3_thread = Some("thread".into());
+        snap.primary.title = Some("Ship the T3 integration".into());
+        snap
+    }
+
+    #[test]
+    fn t3_sessions_wear_the_t3_logo_with_the_provider_as_badge() {
+        let config = Config::default();
+        let a = build(
+            &in_t3("/Users/me/secret-thing", Provider::Antigravity),
+            &config,
+            &hidden(&config),
+        );
+        let assets = a.assets.unwrap();
+        assert_eq!(assets.large_image.as_deref(), Some("t3"));
+        assert_eq!(assets.small_image.as_deref(), Some("antigravity"));
+        assert_eq!(assets.small_text.as_deref(), Some("Antigravity"));
+        assert_eq!(a.details.as_deref(), Some("T3 Code · Antigravity"));
+    }
+
+    #[test]
+    fn the_thread_title_waits_for_full_detail() {
+        for detail in [Detail::Generic, Detail::Project] {
+            let config = Config {
+                detail,
+                ..Default::default()
+            };
+            let a = build(
+                &in_t3("/Users/me/repo", Provider::Claude),
+                &config,
+                &hidden(&config),
+            );
+            assert!(
+                !format!("{a:?}").contains("Ship the T3"),
+                "the title leaked at {detail:?}"
+            );
+        }
+        let config = Config {
+            detail: Detail::Full,
+            ..Default::default()
+        };
+        let a = build(
+            &in_t3("/Users/me/repo", Provider::Claude),
+            &config,
+            &hidden(&config),
+        );
+        assert_eq!(a.details.as_deref(), Some("repo · Ship the T3 integration"));
+    }
+
+    #[test]
+    fn hidden_paths_hide_the_thread_title_too() {
+        let config = Config {
+            detail: Detail::Full,
+            hidden_paths: vec!["/Users/me/work/**".into()],
+            ..Default::default()
+        };
+        let a = build(
+            &in_t3("/Users/me/work/client", Provider::Claude),
+            &config,
+            &hidden(&config),
+        );
+        assert_eq!(a.details.as_deref(), Some("T3 Code · Claude Code"));
+    }
+
+    #[test]
+    fn turning_t3_off_restores_the_plain_card() {
+        let config = Config {
+            t3_code: false,
+            ..Default::default()
+        };
+        let a = build(
+            &in_t3("/Users/me/repo", Provider::Claude),
+            &config,
+            &hidden(&config),
+        );
+        assert_eq!(a.details.as_deref(), Some("Claude Code"));
+        assert_eq!(a.assets.unwrap().large_image.as_deref(), Some("claude"));
     }
 }

@@ -4,6 +4,19 @@ The section matching the tag being built becomes the body of the GitHub release.
 Add a new `## vX.Y.Z` heading before tagging; a tag with no section here still
 releases, it just carries the generated changelog alone.
 
+## v0.4.0
+
+**T3 Code support.** Agents running inside T3 Code show with the T3 logo and the
+provider as a small badge, for example `T3 Code · Antigravity`. Claude Code and Codex
+keep their detailed activity from the hooks. Providers without hooks (Antigravity,
+OpenCode, Cursor, Grok, Kiro) are read from T3's local server with a read-only token
+and show as `Working`, `Waiting for approval` or `Waiting for input`. At
+`detail = "full"` the thread title goes on the card. Run `agent-presence install` once
+to set it up; `agent-presence config` → **T3 Code** turns it off again.
+
+**The daemon disconnects from Discord when there is nothing to show.** It used to keep
+the connection open until it exited.
+
 ## v0.3.1
 
 **Cursor blocked every tool call while the hooks were installed.** Cursor also runs the

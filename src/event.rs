@@ -21,12 +21,75 @@ impl Agent {
             Agent::Codex => "Codex",
         }
     }
+}
 
-    /// Art-asset key uploaded to the Discord application.
-    pub fn asset_key(self) -> &'static str {
+/// Who does the work in a session: one of the agents whose hooks we install, or a
+/// provider that only T3 Code can tell us about, because it has no hooks of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Provider {
+    Claude,
+    Codex,
+    Antigravity,
+    OpenCode,
+    Cursor,
+    Grok,
+    Kiro,
+    Pi,
+    /// A T3 driver this build does not know yet. Shown without a badge.
+    Other,
+}
+
+impl Provider {
+    pub fn label(self) -> &'static str {
         match self {
-            Agent::Claude => "claude",
-            Agent::Codex => "codex",
+            Provider::Claude => Agent::Claude.label(),
+            Provider::Codex => Agent::Codex.label(),
+            Provider::Antigravity => "Antigravity",
+            Provider::OpenCode => "OpenCode",
+            Provider::Cursor => "Cursor",
+            Provider::Grok => "Grok",
+            Provider::Kiro => "Kiro",
+            Provider::Pi => "Pi",
+            Provider::Other => "Agent",
+        }
+    }
+
+    /// Art-asset key uploaded to the Discord application, if there is one.
+    pub fn asset_key(self) -> Option<&'static str> {
+        Some(match self {
+            Provider::Claude => "claude",
+            Provider::Codex => "codex",
+            Provider::Antigravity => "antigravity",
+            Provider::OpenCode => "opencode",
+            Provider::Cursor => "cursor",
+            Provider::Grok => "grok",
+            Provider::Kiro => "kiro",
+            Provider::Pi | Provider::Other => return None,
+        })
+    }
+
+    /// Map a T3 provider driver (`claudeAgent`, `antigravity`, ...) to a provider.
+    pub fn from_t3_driver(driver: &str) -> Self {
+        match driver {
+            "claudeAgent" => Provider::Claude,
+            "codex" => Provider::Codex,
+            "antigravity" => Provider::Antigravity,
+            "opencode" => Provider::OpenCode,
+            "cursor" => Provider::Cursor,
+            "grok" => Provider::Grok,
+            "kiro" => Provider::Kiro,
+            "pi" => Provider::Pi,
+            _ => Provider::Other,
+        }
+    }
+}
+
+impl From<Agent> for Provider {
+    fn from(agent: Agent) -> Self {
+        match agent {
+            Agent::Claude => Provider::Claude,
+            Agent::Codex => Provider::Codex,
         }
     }
 }
@@ -54,6 +117,10 @@ pub enum Activity {
     Delegating,
     Compacting,
     AwaitingApproval,
+    /// The agent asked the user a question and is waiting for the answer.
+    AwaitingInput,
+    /// Busy, without saying on what. All T3 reports for providers that have no hooks.
+    Working,
     Idle,
 }
 
@@ -69,6 +136,8 @@ impl Activity {
             Activity::Delegating => "Delegating to subagents",
             Activity::Compacting => "Compacting context",
             Activity::AwaitingApproval => "Waiting for approval",
+            Activity::AwaitingInput => "Waiting for input",
+            Activity::Working => "Working",
             Activity::Idle => "Idle",
         }
     }
@@ -105,6 +174,10 @@ pub struct HookEvent {
     /// only to match the session against the focused terminal window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tty: Option<String>,
+    /// The T3 Code thread this session belongs to, when the agent runs inside T3. T3 puts
+    /// it in the agent's environment, so the hook reads it from there — see `hook.rs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t3_thread: Option<String>,
 }
 
 impl HookEvent {
@@ -158,6 +231,7 @@ impl HookEvent {
                 .map(str::to_owned),
             target: extract_target(tool_name, &raw["tool_input"]),
             tty: None,
+            t3_thread: None,
         })
     }
 }

@@ -18,6 +18,9 @@ pub enum FocusHint {
     Tty(String),
     /// Working directory of the focused tab. Coarser: two sessions in one repo tie.
     Cwd(String),
+    /// T3 Code is in front. It does not say which thread is open, so this matches every
+    /// session running inside T3.
+    T3,
 }
 
 impl FocusHint {
@@ -43,9 +46,20 @@ pub fn normalize_cwd(raw: &str) -> String {
     raw.trim_end_matches('/').to_string()
 }
 
+/// Bundle identifier prefix of the T3 Code desktop app, release and beta alike.
+#[cfg(target_os = "macos")]
+const T3_BUNDLE_PREFIX: &str = "com.t3tools.t3code";
+
 /// Ask the frontmost terminal what it is showing. Blocking — call from a blocking task.
 #[cfg(target_os = "macos")]
 pub fn focused_target() -> Option<FocusHint> {
+    // `lsappinfo` reads the frontmost app from Launch Services without an Automation
+    // grant, which is what T3 would otherwise cost: an Electron app answers AppleScript
+    // only after a second permission prompt.
+    if frontmost_bundle_id().is_some_and(|id| id.starts_with(T3_BUNDLE_PREFIX)) {
+        return Some(FocusHint::T3);
+    }
+
     // Each app is guarded by `is running` so the query never launches anything, and by
     // `frontmost` so a background terminal cannot claim focus. System Events is
     // deliberately not used: it would require a second, much broader TCC grant.
@@ -96,6 +110,34 @@ return ""
     FocusHint::parse(&String::from_utf8_lossy(&out.stdout))
 }
 
+#[cfg(target_os = "macos")]
+fn frontmost_bundle_id() -> Option<String> {
+    let front = std::process::Command::new("lsappinfo")
+        .arg("front")
+        .output()
+        .ok()?;
+    let asn = String::from_utf8_lossy(&front.stdout).trim().to_string();
+    if asn.is_empty() {
+        return None;
+    }
+    let info = std::process::Command::new("lsappinfo")
+        .args(["info", "-only", "bundleid", &asn])
+        .output()
+        .ok()?;
+    parse_bundle_id(&String::from_utf8_lossy(&info.stdout))
+}
+
+/// `"CFBundleIdentifier"="com.t3tools.t3code"` or `bundleID="..."`, depending on the
+/// macOS release — take whatever sits in the last pair of quotes on the matching line.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_bundle_id(output: &str) -> Option<String> {
+    let line = output
+        .lines()
+        .find(|l| l.contains("bundleID=") || l.contains("CFBundleIdentifier"))?;
+    let value = line.rsplit('=').next()?.trim().trim_matches('"');
+    (!value.is_empty() && value != "[ NULL ]").then(|| value.to_string())
+}
+
 #[cfg(not(target_os = "macos"))]
 pub fn focused_target() -> Option<FocusHint> {
     None
@@ -116,6 +158,19 @@ mod tests {
             Some(FocusHint::Cwd("/a/repo".into())),
             "trailing slash must be normalized away"
         );
+    }
+
+    #[test]
+    fn reads_the_bundle_id_in_both_lsappinfo_shapes() {
+        assert_eq!(
+            parse_bundle_id("    bundleID=\"com.t3tools.t3code\"\n"),
+            Some("com.t3tools.t3code".into())
+        );
+        assert_eq!(
+            parse_bundle_id("\"CFBundleIdentifier\"=\"com.mitchellh.ghostty\"\n"),
+            Some("com.mitchellh.ghostty".into())
+        );
+        assert_eq!(parse_bundle_id("    bundleID=[ NULL ]\n"), None);
     }
 
     #[test]

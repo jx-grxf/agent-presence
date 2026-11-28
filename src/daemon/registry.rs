@@ -1,19 +1,23 @@
 //! Tracks every live agent session and decides which one the card represents.
 
 use super::focus::{self, FocusHint};
-use crate::event::{Activity, Agent, EventKind, HookEvent};
-use std::collections::HashMap;
+use crate::event::{Activity, EventKind, HookEvent, Provider};
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct Session {
-    pub agent: Agent,
+    pub provider: Provider,
     pub activity: Activity,
     pub cwd: Option<String>,
     pub model: Option<String>,
     pub target: Option<String>,
     /// Terminal the session runs in, when the hook could determine one.
     pub tty: Option<String>,
+    /// T3 Code thread the session belongs to, when it runs inside T3.
+    pub t3_thread: Option<String>,
+    /// Title of that thread, as T3 reports it. Only surfaced at `detail = "full"`.
+    pub title: Option<String>,
     /// Wall-clock start, as unix seconds, for Discord's elapsed timer.
     pub started_unix: u64,
     pub started: Instant,
@@ -41,6 +45,10 @@ pub struct Snapshot {
 /// incumbent keeps the card.
 const SWITCH_MARGIN: Duration = Duration::from_secs(10);
 
+/// Key prefix of sessions that exist only because T3 reported a running thread, as
+/// opposed to sessions an agent's hooks told us about.
+const T3_PREFIX: &str = "t3:";
+
 #[derive(Default)]
 pub struct Registry {
     sessions: HashMap<String, Session>,
@@ -65,6 +73,16 @@ impl Registry {
                 }
             }
             EventKind::SessionStart | EventKind::Activity(_) => {
+                // The hooks know more than T3's thread list, so once they speak for a
+                // thread the stand-in built from that list goes, and the card follows.
+                if let Some(thread) = &event.t3_thread {
+                    let stand_in = format!("{T3_PREFIX}{thread}");
+                    if self.sessions.remove(&stand_in).is_some()
+                        && self.primary.as_deref() == Some(stand_in.as_str())
+                    {
+                        self.primary = Some(event.session_id.clone());
+                    }
+                }
                 let activity = match event.kind {
                     EventKind::Activity(a) => a,
                     _ => Activity::Starting,
@@ -73,12 +91,14 @@ impl Registry {
                     .sessions
                     .entry(event.session_id)
                     .or_insert_with(|| Session {
-                        agent: event.agent,
+                        provider: event.agent.into(),
                         activity,
                         cwd: event.cwd.clone(),
                         model: event.model.clone(),
                         target: event.target.clone(),
                         tty: event.tty.clone(),
+                        t3_thread: None,
+                        title: None,
                         started_unix: unix_now(),
                         started: now,
                         last_seen: now,
@@ -96,7 +116,79 @@ impl Registry {
                 if event.tty.is_some() {
                     entry.tty = event.tty;
                 }
+                if event.t3_thread.is_some() {
+                    entry.t3_thread = event.t3_thread;
+                }
             }
+        }
+    }
+
+    /// Bring the registry in line with the threads T3 says are running right now.
+    ///
+    /// A thread whose agent already reports through hooks only lends its title to that
+    /// session. Every other running thread becomes a session of its own, refreshed on
+    /// each call so it counts as active for as long as T3 says it runs, and dropped the
+    /// moment it stops. An empty slice clears all of them, which is how turning T3
+    /// support off takes effect.
+    pub fn sync_t3(&mut self, threads: &[crate::t3::Thread]) {
+        let now = Instant::now();
+        let mut hooked: HashSet<String> = HashSet::new();
+        for (id, session) in self.sessions.iter_mut() {
+            if id.starts_with(T3_PREFIX) {
+                continue;
+            }
+            let Some(thread_id) = session.t3_thread.as_deref() else {
+                continue;
+            };
+            if let Some(thread) = threads.iter().find(|t| t.id == thread_id) {
+                session.title = thread.title.clone();
+                // Claude Code run through T3's agent SDK leaves `model` out of its hook
+                // payloads, so the card had no model at all. T3 knows which one it picked.
+                if session.model.is_none() {
+                    session.model = thread.model.clone();
+                }
+            }
+            hooked.insert(thread_id.to_string());
+        }
+
+        let wanted: HashSet<String> = threads
+            .iter()
+            .filter(|t| !hooked.contains(&t.id))
+            .map(|t| format!("{T3_PREFIX}{}", t.id))
+            .collect();
+        self.sessions
+            .retain(|id, _| !id.starts_with(T3_PREFIX) || wanted.contains(id));
+        if self
+            .primary
+            .as_ref()
+            .is_some_and(|id| !self.sessions.contains_key(id))
+        {
+            self.primary = None;
+        }
+
+        for thread in threads.iter().filter(|t| !hooked.contains(&t.id)) {
+            let entry = self
+                .sessions
+                .entry(format!("{T3_PREFIX}{}", thread.id))
+                .or_insert_with(|| Session {
+                    provider: thread.provider,
+                    activity: thread.activity,
+                    cwd: None,
+                    model: None,
+                    target: None,
+                    tty: None,
+                    t3_thread: Some(thread.id.clone()),
+                    title: None,
+                    started_unix: unix_now(),
+                    started: now,
+                    last_seen: now,
+                });
+            entry.provider = thread.provider;
+            entry.activity = thread.activity;
+            entry.cwd = thread.cwd.clone();
+            entry.model = thread.model.clone();
+            entry.title = thread.title.clone();
+            entry.last_seen = now;
         }
     }
 
@@ -109,13 +201,14 @@ impl Registry {
             .sessions
             .iter()
             .map(|(id, s)| crate::ipc::SessionInfo {
-                agent: s.agent,
+                agent: s.provider,
                 activity: s.activity,
                 cwd: s.cwd.clone(),
                 model: s.model.clone(),
                 quiet_secs: now.duration_since(s.last_seen).as_secs(),
                 age_secs: now.duration_since(s.started).as_secs(),
                 on_card: self.primary.as_deref() == Some(id.as_str()),
+                in_t3: s.t3_thread.is_some(),
             })
             .collect();
         out.sort_by_key(|s| (!s.on_card, s.quiet_secs));
@@ -126,8 +219,11 @@ impl Registry {
     pub fn expire(&mut self, idle_timeout: Duration) -> usize {
         let now = Instant::now();
         let before = self.sessions.len();
-        self.sessions
-            .retain(|_, s| now.duration_since(s.last_seen) < idle_timeout);
+        // T3's stand-ins are removed by `sync_t3` as soon as their thread stops; a long
+        // run with no state change must not time out underneath it.
+        self.sessions.retain(|id, s| {
+            id.starts_with(T3_PREFIX) || now.duration_since(s.last_seen) < idle_timeout
+        });
         before - self.sessions.len()
     }
 
@@ -219,6 +315,7 @@ impl Registry {
 
 fn matches_hint(session: &Session, hint: &FocusHint) -> bool {
     match hint {
+        FocusHint::T3 => session.t3_thread.is_some(),
         FocusHint::Tty(tty) => session.tty.as_deref() == Some(tty.as_str()),
         FocusHint::Cwd(cwd) => session
             .cwd
@@ -239,6 +336,8 @@ pub fn unix_now() -> u64 {
 mod tests {
     use super::*;
 
+    use crate::event::Agent;
+
     fn ev(session: &str, kind: EventKind) -> HookEvent {
         HookEvent {
             agent: Agent::Claude,
@@ -248,6 +347,7 @@ mod tests {
             model: Some("claude-opus-4-8".into()),
             target: None,
             tty: None,
+            t3_thread: None,
         }
     }
 
@@ -453,5 +553,95 @@ mod tests {
             Activity::Researching,
             "a departed incumbent must not keep the card out of reach"
         );
+    }
+
+    fn thread(id: &str, provider: Provider) -> crate::t3::Thread {
+        crate::t3::Thread {
+            id: id.into(),
+            provider,
+            activity: Activity::Working,
+            model: Some("gemini-4-neon".into()),
+            cwd: Some("/repo".into()),
+            title: Some("Fix the parser".into()),
+        }
+    }
+
+    #[test]
+    fn a_running_t3_thread_without_hooks_becomes_a_session() {
+        let mut r = Registry::default();
+        r.sync_t3(&[thread("x", Provider::Antigravity)]);
+        let snap = r.snapshot().unwrap();
+        assert_eq!(snap.primary.provider, Provider::Antigravity);
+        assert_eq!(snap.primary.activity, Activity::Working);
+        assert_eq!(snap.primary.title.as_deref(), Some("Fix the parser"));
+
+        r.sync_t3(&[]);
+        assert!(r.is_empty(), "a stopped thread must leave the card");
+    }
+
+    #[test]
+    fn hooks_take_over_a_thread_without_duplicating_it() {
+        let mut r = Registry::default();
+        r.sync_t3(&[thread("x", Provider::Claude)]);
+        r.snapshot().unwrap();
+
+        r.apply(HookEvent {
+            t3_thread: Some("x".into()),
+            ..ev("claude-session", EventKind::Activity(Activity::Editing))
+        });
+        assert_eq!(
+            r.len(),
+            1,
+            "the T3 stand-in must give way to the hook session"
+        );
+
+        // The next poll still lists the thread; it must lend its title, not come back.
+        r.sync_t3(&[thread("x", Provider::Claude)]);
+        assert_eq!(r.len(), 1);
+        let snap = r.snapshot().unwrap();
+        assert_eq!(snap.primary.activity, Activity::Editing);
+        assert_eq!(snap.primary.title.as_deref(), Some("Fix the parser"));
+        assert_eq!(
+            snap.primary.model.as_deref(),
+            Some("claude-opus-4-8"),
+            "the hook's own model wins over T3's"
+        );
+    }
+
+    #[test]
+    fn t3_fills_in_a_model_the_hooks_left_out() {
+        let mut r = Registry::default();
+        r.apply(HookEvent {
+            t3_thread: Some("x".into()),
+            model: None,
+            ..ev("claude-session", EventKind::Activity(Activity::Editing))
+        });
+        r.sync_t3(&[thread("x", Provider::Claude)]);
+        assert_eq!(
+            r.snapshot().unwrap().primary.model.as_deref(),
+            Some("gemini-4-neon")
+        );
+    }
+
+    #[test]
+    fn t3_stand_ins_do_not_expire_while_their_thread_runs() {
+        let mut r = Registry::default();
+        r.sync_t3(&[thread("x", Provider::Grok)]);
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(r.expire(Duration::from_millis(1)), 0);
+    }
+
+    #[test]
+    fn a_focused_t3_window_prefers_t3_sessions() {
+        let mut r = Registry::default();
+        r.sync_t3(&[thread("x", Provider::Antigravity)]);
+        std::thread::sleep(Duration::from_millis(2));
+        r.apply(ev_in(
+            "terminal",
+            EventKind::Activity(Activity::Editing),
+            "/dev/ttys001",
+        ));
+        let snap = r.snapshot_focused(Some(&FocusHint::T3)).unwrap();
+        assert_eq!(snap.primary.provider, Provider::Antigravity);
     }
 }

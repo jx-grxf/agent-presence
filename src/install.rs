@@ -203,6 +203,8 @@ pub fn run(uninstall: bool, only: Option<Agent>) -> Result<()> {
         }
     }
 
+    report_t3(uninstall);
+
     if uninstall {
         println!(
             "\n{}",
@@ -236,6 +238,48 @@ pub fn run(uninstall: bool, only: Option<Agent>) -> Result<()> {
     Ok(())
 }
 
+/// Set up or tear down T3 Code support alongside the hooks, and say what happened.
+fn report_t3(uninstall: bool) {
+    use crate::autostart::Outcome as Auto;
+    if uninstall {
+        match crate::t3::switch_off() {
+            Ok(Auto::Removed) => ui::ok(&format!("T3 Code {}", ui::dim("login item removed"))),
+            Ok(_) => {}
+            Err(e) => ui::field(
+                "T3 Code",
+                &ui::dim(&format!("could not remove login item: {e:#}")),
+            ),
+        }
+        return;
+    }
+    if !crate::t3::is_installed() {
+        return;
+    }
+    if !crate::config::Config::load().t3_code {
+        ui::field(
+            "",
+            &ui::dim("T3 Code found, support switched off in `agent-presence config`"),
+        );
+        return;
+    }
+    match crate::t3::switch_on() {
+        Ok(on) => {
+            let start = match on.autostart {
+                Auto::Unsupported => "daemon stays up while T3 runs",
+                _ => "starts at login",
+            };
+            ui::ok(&format!("T3 Code {}", ui::dim(start)));
+            if let Some(error) = on.token_error {
+                ui::field(
+                    "",
+                    &ui::dim(&format!("no T3 token yet, retried once T3 runs: {error}")),
+                );
+            }
+        }
+        Err(e) => ui::field("T3 Code", &ui::dim(&format!("not set up: {e:#}"))),
+    }
+}
+
 fn read_json(path: &Path) -> Result<Value> {
     match std::fs::read_to_string(path) {
         Ok(text) if text.trim().is_empty() => Ok(json!({})),
@@ -266,7 +310,7 @@ fn write_json(path: &Path, value: &Value) -> Result<()> {
 /// versioned directory — `…/Cellar/agent-presence/0.1.0/bin/…` — that the next upgrade
 /// deletes, silently breaking every hook. So prefer whichever `PATH` entry leads to
 /// this same binary: package managers keep those stable across versions.
-fn stable_exe_path() -> Result<String> {
+pub(crate) fn stable_exe_path() -> Result<String> {
     let exe = std::env::current_exe()?;
     let target = exe.canonicalize().unwrap_or_else(|_| exe.clone());
     let name = exe.file_name().unwrap_or_default().to_owned();
