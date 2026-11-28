@@ -53,6 +53,10 @@ pub struct Config {
     /// only while no session is live so it cannot pull the binary out from under a turn
     /// in progress. A standalone binary has no owner to delegate to, so nothing happens.
     pub auto_update: bool,
+    /// Show agents running inside T3 Code: the T3 logo on the card, and providers that
+    /// have no hooks of their own (Antigravity, OpenCode, Cursor, ...), read from T3's
+    /// local server. Does nothing on a machine without T3.
+    pub t3_code: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,6 +78,7 @@ impl Default for Config {
             follow_focus: true,
             update_check: true,
             auto_update: false,
+            t3_code: true,
         }
     }
 }

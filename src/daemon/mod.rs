@@ -29,9 +29,26 @@ const FOCUS_TIMEOUT: Duration = Duration::from_millis(800);
 /// How long to wait for Discord to take the card down before exiting anyway.
 const CLEAR_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// What reaches the event loop from a control connection.
+/// How often to ask T3 for its threads while its server runs. Each answer also keeps
+/// the sessions built from it alive, so this has to stay well under the switch margin.
+const T3_POLL: Duration = Duration::from_secs(4);
+/// How often to look for a T3 server that is not running. One small file read.
+const T3_IDLE_POLL: Duration = Duration::from_secs(10);
+/// Minimum spacing between two attempts to mint a T3 token, so a server that refuses
+/// every token cannot make us spawn its CLI on every poll.
+const T3_MINT_COOLDOWN: Duration = Duration::from_secs(10 * 60);
+/// How often a resident daemon that found another daemon in charge tries again.
+const RESIDENT_RETRY: Duration = Duration::from_secs(30);
+
+/// What reaches the event loop from a control connection or the T3 watcher.
 enum Incoming {
     Event(HookEvent),
+    /// Whether T3's server is up, and the busy threads it reported. `None` when the
+    /// poll failed, which leaves the sessions as they were.
+    T3 {
+        running: bool,
+        threads: Option<Vec<crate::t3::Thread>>,
+    },
     /// A query, with the channel to answer it on. Handled in the loop because that is
     /// where the registry lives.
     Sessions(tokio::sync::oneshot::Sender<ipc::SessionsReply>),
@@ -125,12 +142,29 @@ fn file_stamp() -> Option<std::time::SystemTime> {
         .ok()
 }
 
-pub async fn run() -> Result<()> {
-    let _lock = SingleInstance::acquire()?;
+/// `resident` is the instance the login item starts: it stays up with no session as long
+/// as T3 support is on, so a provider without hooks can still light the card up.
+pub async fn run(resident: bool) -> Result<()> {
+    let _lock = if resident {
+        // A hook may have started a daemon before login items ran, or the user restarted
+        // one. Waiting for it to finish beats exiting, which launchd would only answer by
+        // starting us again.
+        loop {
+            match SingleInstance::acquire() {
+                Ok(lock) => break lock,
+                Err(_) if Config::load().t3_code => tokio::time::sleep(RESIDENT_RETRY).await,
+                Err(e) => return Err(e),
+            }
+        }
+    } else {
+        SingleInstance::acquire()?
+    };
     let mut live = LiveConfig::load();
     let socket = config::control_socket_path();
 
     let (tx, mut rx) = mpsc::channel::<Incoming>(256);
+    let (t3_enabled, t3_enabled_rx) = tokio::sync::watch::channel(live.config.t3_code);
+    tokio::spawn(watch_t3(tx.clone(), t3_enabled_rx));
 
     #[allow(unused_mut)]
     let mut listener = ipc::Listener::bind(&socket).await?;
@@ -178,6 +212,7 @@ pub async fn run() -> Result<()> {
     let mut registry = Registry::default();
     let mut ticker = tokio::time::interval(TICK);
     let mut idle_since: Option<std::time::Instant> = Some(std::time::Instant::now());
+    let mut t3_running = false;
 
     loop {
         tokio::select! {
@@ -186,6 +221,12 @@ pub async fn run() -> Result<()> {
                     Incoming::Event(event) => {
                         tracing::debug!(?event.kind, session = %event.session_id, "event");
                         registry.apply(event);
+                    }
+                    Incoming::T3 { running, threads } => {
+                        t3_running = running;
+                        if let Some(threads) = threads {
+                            registry.sync_t3(&threads);
+                        }
                     }
                     // Answering from here rather than from the connection task is what
                     // keeps the registry single-owner and lock-free.
@@ -199,6 +240,7 @@ pub async fn run() -> Result<()> {
             }
             _ = ticker.tick() => {
                 live.reload_if_changed();
+                t3_enabled.send_if_modified(|on| std::mem::replace(on, live.config.t3_code) != live.config.t3_code);
                 let config = &live.config;
                 registry.expire(config.idle_timeout);
 
@@ -222,7 +264,10 @@ pub async fn run() -> Result<()> {
                     activity: desired,
                 });
 
-                if registry.is_empty() {
+                // T3 can start a provider that has no hooks at any moment, and nothing
+                // else would bring a daemon back for it.
+                let keep_for_t3 = config.t3_code && (resident || t3_running);
+                if registry.is_empty() && !keep_for_t3 {
                     let since = idle_since.get_or_insert_with(std::time::Instant::now);
                     if since.elapsed() > SHUTDOWN_AFTER_IDLE {
                         tracing::info!("no sessions for {SHUTDOWN_AFTER_IDLE:?}, exiting");
@@ -251,6 +296,106 @@ pub async fn run() -> Result<()> {
     }
 }
 
+/// Poll T3's server for busy threads and forward them to the event loop.
+///
+/// Runs for the daemon's whole life but costs one small file read every few seconds
+/// while T3 is closed, and nothing at all while T3 support is off.
+async fn watch_t3(tx: mpsc::Sender<Incoming>, mut enabled: tokio::sync::watch::Receiver<bool>) {
+    let mut last_mint: Option<std::time::Instant> = None;
+    let mut reported_empty = false;
+    loop {
+        if !*enabled.borrow_and_update() {
+            if !reported_empty {
+                let _ = tx
+                    .send(Incoming::T3 {
+                        running: false,
+                        threads: Some(Vec::new()),
+                    })
+                    .await;
+                reported_empty = true;
+            }
+            if enabled.changed().await.is_err() {
+                return;
+            }
+            continue;
+        }
+
+        let server = tokio::task::spawn_blocking(crate::t3::running_server)
+            .await
+            .ok()
+            .flatten();
+        let Some(server) = server else {
+            if !reported_empty {
+                let _ = tx
+                    .send(Incoming::T3 {
+                        running: false,
+                        threads: Some(Vec::new()),
+                    })
+                    .await;
+                reported_empty = true;
+            }
+            pause(&mut enabled, T3_IDLE_POLL).await;
+            continue;
+        };
+
+        let token = match crate::t3::stored_token() {
+            Some(token) => Some(token),
+            None if last_mint.is_none_or(|at| at.elapsed() > T3_MINT_COOLDOWN) => {
+                last_mint = Some(std::time::Instant::now());
+                match tokio::task::spawn_blocking(crate::t3::mint_token).await {
+                    Ok(Ok(token)) => {
+                        tracing::info!("minted a read-only T3 token");
+                        Some(token)
+                    }
+                    Ok(Err(e)) => {
+                        tracing::warn!("could not get a T3 token: {e:#}");
+                        None
+                    }
+                    Err(_) => None,
+                }
+            }
+            None => None,
+        };
+
+        let threads = match token {
+            Some(token) => match crate::t3::fetch_threads(&server, &token).await {
+                Ok(threads) => Some(threads),
+                Err(crate::t3::FetchError::Unauthorized) => {
+                    tracing::info!("T3 refused the stored token, minting a new one");
+                    crate::t3::discard_token();
+                    last_mint = None;
+                    None
+                }
+                Err(crate::t3::FetchError::Other(e)) => {
+                    tracing::debug!("T3 poll failed: {e:#}");
+                    None
+                }
+            },
+            None => None,
+        };
+        // A failed poll reports nothing rather than an empty list: one hiccup must not
+        // take a running thread off the card and put it back four seconds later.
+        if let Some(threads) = &threads {
+            reported_empty = threads.is_empty();
+        }
+        let _ = tx
+            .send(Incoming::T3 {
+                running: true,
+                threads,
+            })
+            .await;
+        pause(&mut enabled, T3_POLL).await;
+    }
+}
+
+/// Sleep, but wake early when T3 support is switched on or off.
+async fn pause(enabled: &mut tokio::sync::watch::Receiver<bool>, how_long: Duration) {
+    tokio::select! {
+        _ = tokio::time::sleep(how_long) => {}
+        _ = enabled.changed() => {}
+    }
+}
+
 /// What the event loop wants shown, handed to the task that owns the Discord connection.
 struct PresenceUpdate {
     /// Carried per update so a `client_id` changed in the config takes effect without the
@@ -272,6 +417,11 @@ async fn drive_presence(mut updates: mpsc::Receiver<PresenceUpdate>) {
         while let Ok(newer) = updates.try_recv() {
             update = newer;
         }
+        // Nothing to show and nothing shown: stay off Discord's socket entirely, so a
+        // daemon waiting for T3 is not a connected app on the user's profile.
+        if update.activity.is_none() && client.is_none() {
+            continue;
+        }
         let reconnect = client
             .as_ref()
             .is_none_or(|(id, _)| *id != update.client_id);
@@ -287,11 +437,21 @@ async fn drive_presence(mut updates: mpsc::Receiver<PresenceUpdate>) {
             ));
         }
 
-        if let Some((_, client)) = client.as_mut() {
-            if let Err(e) = client.set_activity(update.activity).await {
-                // Expected whenever Discord is closed. Stay alive and retry next tick.
-                tracing::debug!("presence update deferred: {e:#}");
-            }
+        let clearing = update.activity.is_none();
+        let cleared = match client.as_mut() {
+            Some((_, client)) => match client.set_activity(update.activity).await {
+                Ok(()) => clearing,
+                Err(e) => {
+                    // Expected whenever Discord is closed. Stay alive and retry next tick.
+                    tracing::debug!("presence update deferred: {e:#}");
+                    false
+                }
+            },
+            None => false,
+        };
+        // The card is down, so the connection can go with it.
+        if cleared {
+            client = None;
         }
     }
 }
@@ -424,9 +584,17 @@ extern "C" {
 /// Shared by the hook (which starts a daemon when none is listening) and `update`
 /// (which has to bring one back after replacing the binary underneath it).
 pub fn spawn_detached(exe: &std::path::Path) -> Result<()> {
+    spawn_detached_with(exe, false)
+}
+
+/// As `spawn_detached`, optionally as the resident instance a login item would start.
+pub fn spawn_detached_with(exe: &std::path::Path, resident: bool) -> Result<()> {
     let mut cmd = std::process::Command::new(exe);
-    cmd.arg("daemon")
-        .stdin(std::process::Stdio::null())
+    cmd.arg("daemon");
+    if resident {
+        cmd.arg("--resident");
+    }
+    cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
 

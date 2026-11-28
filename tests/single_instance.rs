@@ -34,6 +34,9 @@ impl Sandbox {
         Command::new(env!("CARGO_BIN_EXE_agent-presence"))
             .arg("daemon")
             .env("AGENT_PRESENCE_HOME", &self.0)
+            // Never reach the T3 Code of whoever runs the tests.
+            .env("T3CODE_HOME", std::path::Path::new(&self.0).join("t3"))
+            .env_remove("T3CODE_THREAD_ID")
             // No Discord on CI, and a failed connect is a debug-level non-event.
             .env("AGENT_PRESENCE_LOG", "agent_presence=warn")
             .stdin(Stdio::null())
@@ -251,6 +254,9 @@ fn sessions_and_card_switches_work_without_restarting_the_daemon() {
         let output = Command::new(env!("CARGO_BIN_EXE_agent-presence"))
             .args(args)
             .env("AGENT_PRESENCE_HOME", &sandbox.0)
+            // Never reach the T3 Code of whoever runs the tests.
+            .env("T3CODE_HOME", std::path::Path::new(&sandbox.0).join("t3"))
+            .env_remove("T3CODE_THREAD_ID")
             .output()
             .expect("run command");
         assert!(
@@ -285,6 +291,9 @@ fn sessions_and_card_switches_work_without_restarting_the_daemon() {
         let mut child = Command::new(env!("CARGO_BIN_EXE_agent-presence"))
             .args(["hook", "--agent", agent])
             .env("AGENT_PRESENCE_HOME", &sandbox.0)
+            // Never reach the T3 Code of whoever runs the tests.
+            .env("T3CODE_HOME", std::path::Path::new(&sandbox.0).join("t3"))
+            .env_remove("T3CODE_THREAD_ID")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

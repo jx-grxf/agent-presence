@@ -65,6 +65,10 @@ struct Wizard {
     detected: Vec<(Agent, bool)>,
     /// Filled in by the install step, then re-read from disk to confirm.
     installed: Option<Vec<(Agent, Outcome, bool)>>,
+    /// Whether T3 Code exists here, so its line and toggle only appear when it does.
+    t3_detected: bool,
+    /// What switching T3 support on or off did: a line to show, and whether it worked.
+    t3_result: Option<(String, bool)>,
     discord_ok: Option<String>,
     error: Option<String>,
     quit: bool,
@@ -95,6 +99,8 @@ pub fn run(discord: Option<String>) -> Result<()> {
         config: Config::load(),
         detected,
         installed: None,
+        t3_detected: crate::t3::is_installed(),
+        t3_result: None,
         discord_ok: discord,
         error: None,
         quit: false,
@@ -159,7 +165,12 @@ fn handle_key(wizard: &mut Wizard, code: KeyCode, mods: KeyModifiers) {
     match code {
         KeyCode::Esc | KeyCode::Char('q') => wizard.quit = true,
         KeyCode::Char('c') if mods.contains(KeyModifiers::CONTROL) => wizard.quit = true,
-        KeyCode::Left | KeyCode::Backspace if wizard.step != Step::Privacy => {
+        KeyCode::Left | KeyCode::Backspace
+            if wizard.step != Step::Privacy
+                && !(code == KeyCode::Left
+                    && wizard.step == Step::Install
+                    && wizard.t3_detected) =>
+        {
             wizard.step = wizard.step.prev()
         }
         KeyCode::Enter => match wizard.step {
@@ -173,6 +184,9 @@ fn handle_key(wizard: &mut Wizard, code: KeyCode, mods: KeyModifiers) {
             match wizard.step {
                 Step::Privacy => cycle_detail(&mut wizard.config, back),
                 Step::Focus => wizard.config.follow_focus = !wizard.config.follow_focus,
+                Step::Install if wizard.t3_detected => {
+                    wizard.config.t3_code = !wizard.config.t3_code
+                }
                 _ => {}
             }
         }
@@ -209,10 +223,31 @@ fn perform_install(wizard: &mut Wizard) {
                 })
                 .collect();
             wizard.installed = Some(confirmed);
+            wizard.t3_result = wizard.t3_detected.then(|| t3_setup(wizard.config.t3_code));
             wizard.error = None;
             wizard.step = Step::Done;
         }
         Err(e) => wizard.error = Some(format!("{e:#}")),
+    }
+}
+
+/// Switch T3 support to the chosen state and describe the result in one line.
+fn t3_setup(on: bool) -> (String, bool) {
+    if !on {
+        return match crate::t3::switch_off() {
+            Ok(_) => ("T3 Code support off".into(), true),
+            Err(e) => (format!("T3 Code: {e:#}"), false),
+        };
+    }
+    match crate::t3::switch_on() {
+        Ok(result) => {
+            let start = match result.autostart {
+                crate::autostart::Outcome::Unsupported => "the daemon stays up while T3 runs",
+                _ => "the daemon starts at login",
+            };
+            (format!("T3 Code connected, {start}"), true)
+        }
+        Err(e) => (format!("T3 Code: {e:#}"), false),
     }
 }
 
@@ -273,6 +308,10 @@ fn draw(frame: &mut Frame, wizard: &Wizard) {
             "  enter continue · q quit",
             Style::new().dim(),
         )),
+        (_, Step::Install) if wizard.t3_detected => Line::from(Span::styled(
+            "  ←→ T3 Code · enter install · backspace back · q quit",
+            Style::new().dim(),
+        )),
         (_, Step::Install) => Line::from(Span::styled(
             "  enter install · ← back · q quit",
             Style::new().dim(),
@@ -322,7 +361,13 @@ fn welcome(wizard: &Wizard) -> Vec<Line<'static>> {
             muted(&format!("– {} (not installed)", agent.label()))
         });
     }
-    if wizard.detected.iter().all(|(_, present)| !present) {
+    if wizard.t3_detected {
+        lines.push(Line::from(vec![
+            Span::styled("  ✓ ", Style::new().fg(Color::Green)),
+            Span::raw("T3 Code"),
+        ]));
+    }
+    if wizard.detected.iter().all(|(_, present)| !present) && !wizard.t3_detected {
         lines.push(blank());
         lines.push(Line::from(Span::styled(
             "  Neither agent found — there is nothing to wire up yet.",
@@ -431,6 +476,32 @@ fn install_step(wizard: &Wizard) -> Vec<Line<'static>> {
             muted(&format!("– {} not installed, skipping", agent.label()))
         });
     }
+    if wizard.t3_detected {
+        let on = wizard.config.t3_code;
+        lines.extend([
+            blank(),
+            Line::from(vec![
+                Span::raw("  T3 Code  ← "),
+                Span::styled(
+                    if on { " on " } else { " off " },
+                    Style::new()
+                        .bold()
+                        .fg(if on { Color::Green } else { Color::Gray }),
+                ),
+                Span::raw(" →"),
+            ]),
+            muted(if on {
+                "  T3 logo on the card, and Antigravity, OpenCode & co. too. Adds a login"
+            } else {
+                "  Agents in T3 still show, as plain Claude Code or Codex."
+            }),
+            muted(if on {
+                "  item and a read-only T3 token that can list threads and nothing else."
+            } else {
+                "  Providers without hooks stay dark."
+            }),
+        ]);
+    }
     lines.extend([
         blank(),
         muted("Existing hooks and settings in those files are left untouched, and"),
@@ -469,6 +540,19 @@ fn done(wizard: &Wizard) -> Vec<Line<'static>> {
         }
         None => lines.push(muted("  Nothing was installed.")),
     }
+    if let Some((line, ok)) = &wizard.t3_result {
+        lines.push(if *ok {
+            Line::from(vec![
+                Span::styled("  ✓ ", Style::new().fg(Color::Green)),
+                Span::raw(line.clone()),
+            ])
+        } else {
+            Line::from(Span::styled(
+                format!("  ! {line}"),
+                Style::new().fg(Color::Yellow),
+            ))
+        });
+    }
 
     lines.push(blank());
     lines.push(match &wizard.discord_ok {
@@ -505,6 +589,8 @@ mod tests {
             config: Config::default(),
             detected: vec![(Agent::Claude, true), (Agent::Codex, false)],
             installed: None,
+            t3_detected: true,
+            t3_result: Some(("T3 Code connected, the daemon starts at login".into(), true)),
             discord_ok: None,
             error: None,
             quit: false,
@@ -600,5 +686,23 @@ mod tests {
             screen.contains("did not read back"),
             "a write that cannot be confirmed must not read as success"
         );
+    }
+
+    #[test]
+    fn the_install_step_offers_t3_only_where_it_exists() {
+        let mut w = wizard();
+        w.step = Step::Install;
+        assert!(render(&w, 100, 30).contains("T3 Code"));
+        handle_key(&mut w, KeyCode::Right, KeyModifiers::NONE);
+        assert!(
+            !w.config.t3_code,
+            "the arrows toggle T3 on the install step"
+        );
+
+        w.t3_detected = false;
+        w.config.t3_code = true;
+        assert!(!render(&w, 100, 30).contains("T3 Code"));
+        handle_key(&mut w, KeyCode::Right, KeyModifiers::NONE);
+        assert!(w.config.t3_code, "nothing to toggle without T3");
     }
 }

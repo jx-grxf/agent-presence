@@ -8,7 +8,7 @@
 //! tracking, which is what lets `status`, `doctor` and the settings editor show why the
 //! card says what it says.
 
-use crate::event::{Activity, Agent, HookEvent};
+use crate::event::{Activity, HookEvent, Provider};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -40,7 +40,7 @@ pub enum Request {
 /// is owner-only for the same reason.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionInfo {
-    pub agent: Agent,
+    pub agent: Provider,
     pub activity: Activity,
     pub cwd: Option<String>,
     pub model: Option<String>,
@@ -50,6 +50,9 @@ pub struct SessionInfo {
     pub age_secs: u64,
     /// Whether this is the session currently on the card.
     pub on_card: bool,
+    /// Whether the session runs inside T3 Code. Absent from older daemons.
+    #[serde(default)]
+    pub in_t3: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -192,7 +195,7 @@ pub async fn sessions_or_none() -> Option<SessionsReply> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::EventKind;
+    use crate::event::{Agent, EventKind};
 
     fn an_event() -> HookEvent {
         HookEvent {
@@ -203,6 +206,7 @@ mod tests {
             model: None,
             target: None,
             tty: None,
+            t3_thread: None,
         }
     }
 

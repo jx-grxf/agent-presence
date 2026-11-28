@@ -2,7 +2,7 @@
 
 # agent-presence
 
-**Discord Rich Presence for Claude Code and Codex.**
+**Discord Rich Presence for Claude Code, Codex and T3 Code.**
 
 Show what your coding agent is doing — live on your Discord profile.
 
@@ -36,7 +36,8 @@ A single static binary. No Node, no Python, no bot token.
 Existing Discord presence tools for Claude Code are Node or Python scripts that only
 cover one agent, and often only one OS. `agent-presence` is one ~1.5 MB binary that:
 
-- supports **both Claude Code and Codex** from one daemon
+- supports **both Claude Code and Codex** from one daemon, and every agent inside
+  [T3 Code](#t3-code), including the ones that have no hooks
 - runs on **macOS, Windows and Linux**
 - adds **~6 ms** per agent event, and is a strict no-op if anything goes wrong
 - shows **nothing identifying by default** — see [Privacy](#privacy)
@@ -194,6 +195,10 @@ update_check = true
 # shuts down with no session live, so an upgrade cannot land mid-turn.
 auto_update = false
 
+# Show agents running inside T3 Code, with the T3 logo on the card. Does nothing on a
+# machine without T3. See "T3 Code" below.
+t3_code = true
+
 # Up to two link buttons on the card
 # [[buttons]]
 # label = "GitHub"
@@ -236,6 +241,8 @@ connection strings live. Paths keep only their file name, URLs only their host.
 | running subagents | Delegating to subagents |
 | compacting its context | Compacting context |
 | waiting on a permission prompt | Waiting for approval |
+| asked you a question (T3) | Waiting for input |
+| busy, in a provider without hooks (T3) | Working |
 | done, awaiting input | Idle |
 
 Running several sessions at once? The card follows **the terminal window you are
@@ -259,6 +266,44 @@ Focus following is macOS-only for now (Ghostty, iTerm2 and Terminal.app) and nee
 **Automation** permission macOS asks for the first time it queries your terminal. Deny
 it, set `follow_focus = false`, or run anywhere else, and the card keeps the current
 session until another is at least ten seconds fresher.
+
+## T3 Code
+
+[T3 Code](https://t3.codes) runs Claude Code, Codex and other agents side by side. When
+`agent-presence` finds T3 on the machine, the card for any of them looks like this:
+
+```
+┌──────────────────────────────────────────┐
+│  ▣ ◩  T3 Code · Antigravity              │
+│       Working · Gemini 4 Neon            │
+│       12:34 elapsed                      │
+└──────────────────────────────────────────┘
+```
+
+The large image is the T3 logo, the small badge is the provider. Claude Code and Codex
+inside T3 still report through their hooks, so they show the same detailed activity as
+in a terminal. T3 passes them the thread id, which is how the daemon tells they run in T3.
+
+Antigravity, OpenCode, Cursor, Grok and Kiro have no hooks. For those the daemon asks
+T3's local server every four seconds which threads are running and shows them as
+`Working`, `Waiting for approval` or `Waiting for input`. That needs:
+
+- **A read-only token.** `agent-presence install` asks the T3 CLI for one with the
+  `orchestration:read` scope. It can list threads and nothing else. It is stored in
+  `~/.config/agent-presence/t3-token.json`, readable by you alone, lives 90 days and is
+  replaced automatically when it expires. Switching T3 support off revokes it.
+- **A login item.** Nothing would start the daemon for a provider without hooks, so on
+  macOS (LaunchAgent) and Linux (XDG autostart) a daemon starts at login. It reads one
+  small file every ten seconds while T3 is closed and holds no Discord connection while
+  there is nothing to show. On Windows the daemon a hook started stays up while T3 runs.
+
+The privacy rules are the same as everywhere else. At `detail = "full"` the thread
+title replaces the branch on line 1; at `generic` and `project` it never leaves the
+machine, and `hidden_paths` hides it too. With T3 in front, the card follows the T3
+sessions.
+
+Turn it off with `agent-presence config` → **T3 Code**. That removes the login item and
+revokes the token; agents in T3 then show as plain Claude Code or Codex.
 
 ## How it works
 
@@ -303,7 +348,7 @@ If Discord is closed, the daemon keeps running and reconnects when it comes back
 
 | Command | Does |
 |---|---|
-| `agent-presence install` | Add hooks to Claude Code and Codex |
+| `agent-presence install` | Add hooks to Claude Code and Codex, and set up T3 Code |
 | `agent-presence install --uninstall` | Remove them again |
 | `agent-presence config` | Edit settings in a menu, with a live card preview |
 | `agent-presence status` | Daemon, live sessions, config and Application ID |
@@ -329,8 +374,9 @@ only if you want the card to carry your own name and artwork:
 
 1. Create an application at [discord.com/developers/applications](https://discord.com/developers/applications).
    Its name becomes the bold first line of the card.
-2. Under **Rich Presence → Art Assets**, upload two images keyed exactly `claude`
-   and `codex`.
+2. Under **Rich Presence → Art Assets**, upload images keyed exactly `claude` and
+   `codex`. For T3 Code also `t3`, `antigravity`, `opencode`, `cursor`, `grok` and
+   `kiro`; all of them are in [`assets/`](assets).
 3. Copy the Application ID into your config:
 
 ```toml

@@ -1,3 +1,4 @@
+mod autostart;
 mod config;
 mod daemon;
 mod discord;
@@ -6,6 +7,7 @@ mod hook;
 mod install;
 mod ipc;
 mod onboarding;
+mod t3;
 mod tui;
 mod ui;
 mod update;
@@ -40,7 +42,11 @@ enum Command {
         agent: Agent,
     },
     /// Run the presence daemon in the foreground.
-    Daemon,
+    Daemon {
+        /// Stay up with no live session while T3 support is on. Used by the login item.
+        #[arg(long)]
+        resident: bool,
+    },
     /// Install hooks into Claude Code and Codex.
     Install {
         /// Remove previously installed hooks instead.
@@ -96,12 +102,15 @@ async fn main() -> Result<()> {
         // change while it is open, and an async call inside a draw callback cannot.
         return onboarding::run(probe_discord().await);
     };
-    init_logging(matches!(command, Command::Hook { .. } | Command::Daemon));
+    init_logging(matches!(
+        command,
+        Command::Hook { .. } | Command::Daemon { .. }
+    ));
 
     match command {
         // Never returns an error: a failing hook must not disturb the agent.
         Command::Hook { agent } => hook::run(agent).await,
-        Command::Daemon => daemon::run().await?,
+        Command::Daemon { resident } => daemon::run(resident).await?,
         Command::Install { uninstall, agent } => install::run(uninstall, agent)?,
         Command::Config => tui::run().await?,
         Command::Status => status().await?,
@@ -218,9 +227,14 @@ async fn sessions() {
             .and_then(|c| std::path::Path::new(c).file_name())
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "—".into());
+        let who = if session.in_t3 {
+            format!("{} · T3", session.agent.label())
+        } else {
+            session.agent.label().to_string()
+        };
         println!(
-            "  {marker} {:<14} {:<22} {}",
-            session.agent.label(),
+            "  {marker} {:<18} {:<22} {}",
+            who,
             project,
             ui::dim(session.activity.verb())
         );
@@ -245,6 +259,30 @@ async fn sessions() {
     if !reply.card_enabled {
         ui::warn("the card is switched off — `agent-presence on` to show it again");
     }
+}
+
+/// T3 support in one line: whether it is on, and whether its parts are in place.
+fn describe_t3(config: &config::Config) -> String {
+    if !t3::is_installed() {
+        return ui::dim("T3 Code not found");
+    }
+    if !config.t3_code {
+        return "off".into();
+    }
+    let mut parts = vec!["on".to_string()];
+    parts.push(if autostart::is_installed() {
+        "starts at login".into()
+    } else if cfg!(windows) {
+        "daemon stays up while T3 runs".into()
+    } else {
+        ui::yellow("no login item — run `agent-presence install`")
+    });
+    parts.push(if t3::stored_token().is_some() {
+        "token stored".into()
+    } else {
+        ui::dim("token minted when T3 runs")
+    });
+    parts.join(" · ")
 }
 
 /// One line summarising what the daemon is tracking, for `status` and `doctor`.
@@ -313,6 +351,7 @@ async fn status() -> Result<()> {
         ui::yellow("no — card is suppressed")
     };
     ui::field("enabled", &enabled);
+    ui::field("t3 code", &describe_t3(&config));
     ui::field("app id", &config.effective_client_id());
 
     ui::heading("Paths");
