@@ -1,6 +1,6 @@
 [package]
 name = "agent-presence"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Discord Rich Presence for Claude Code, Codex and T3 Code"

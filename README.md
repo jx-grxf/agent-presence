@@ -34,7 +34,7 @@ A single static binary. No Node, no Python, no bot token.
 ## Why another one?
 
 Existing Discord presence tools for Claude Code are Node or Python scripts that only
-cover one agent, and often only one OS. `agent-presence` is one ~1.5 MB binary that:
+cover one agent, and often only one OS. `agent-presence` is one ~1.8 MB binary that:
 
 - supports **both Claude Code and Codex** from one daemon, and every agent inside
   [T3 Code](#t3-code), including the ones that have no hooks
@@ -94,8 +94,12 @@ It detects which agents you have, asks the two questions that matter, installs t
 hooks, and reads the files back to confirm. Quitting before the install step leaves
 your machine exactly as it was.
 
-That is the whole setup. The daemon starts itself with your next session and shuts
-down on its own once you stop coding.
+That is the whole setup. The daemon starts itself with your next session and exits once
+no session has been live for 90 seconds. With [T3 Code](#t3-code) it starts at login and
+stays.
+
+Codex skips new and changed hooks until you trust them: run `/hooks` in Codex once after
+an install or an update that says so.
 
 To remove it completely:
 
@@ -130,7 +134,7 @@ Daemon
 
 `update_check` only ever reports. Set `auto_update = true` and the daemon will also
 install the release, but only through the package manager that owns the binary and only
-as it shuts down with no session live — an upgrade that lands mid-turn leaves the next
+while no session is live — an upgrade that lands mid-turn leaves the next
 hook pointing at a file the package manager has already deleted. A standalone binary has
 no manager to delegate to, so it is skipped with a log line rather than guessed at.
 
@@ -171,7 +175,8 @@ detail = "generic"
 # Show the model name, e.g. "Opus 4.8"
 show_model = true
 
-# Always generic for these paths, whatever `detail` says
+# Always generic for these paths and everything below them, whatever `detail` says.
+# Worktrees of a hidden repository are hidden too, wherever they are.
 hidden_paths = ["~/work/**", "~/clients/**"]
 
 # Your own Discord application, if you would rather not use the bundled one
@@ -191,8 +196,8 @@ follow_focus = true
 update_check = true
 
 # Install it too, on the daemon's own initiative. Off by default. It runs whatever
-# package manager owns the binary — nothing self-overwrites — and only as the daemon
-# shuts down with no session live, so an upgrade cannot land mid-turn.
+# package manager owns the binary — nothing self-overwrites — and only while no
+# session is live, so an upgrade cannot land mid-turn.
 auto_update = false
 
 # Show agents running inside T3 Code, with the T3 logo on the card. Does nothing on a
@@ -219,6 +224,7 @@ shape that cannot carry a secret:
 
 | Agent runs | Card says |
 |---|---|
+| `ssh prod-db` | `Running commands: ssh` |
 | `git push origin main 2>&1 \| tail -3` | `Running commands: git push` |
 | `STRIPE_KEY=sk_live_9f2 ./deploy.sh` | `Running commands: deploy.sh` |
 | `curl -H "Authorization: Bearer …" https://api.acme.io` | `Running commands: curl` |
@@ -227,7 +233,8 @@ shape that cannot carry a secret:
 | a web search | `Researching` — the query is never sent |
 
 Command arguments are dropped wholesale, because that is where keys, hosts, paths and
-connection strings live. Paths keep only their file name, URLs only their host.
+connection strings live. The word after the program stays only for programs with fixed
+subcommands, such as `git` or `cargo`. Paths keep only their file name, URLs only their host.
 
 ## What gets shown
 
@@ -239,11 +246,16 @@ connection strings live. Paths keep only their file name, URLs only their host.
 | reading or searching | Reading code |
 | searching the web | Researching |
 | running subagents | Delegating to subagents |
+| calling an MCP server | Using tools |
 | compacting its context | Compacting context |
 | waiting on a permission prompt | Waiting for approval |
-| asked you a question (T3) | Waiting for input |
+| waiting for your answer to a question | Waiting for input |
 | busy, in a provider without hooks (T3) | Working |
-| done, awaiting input | Idle |
+| done, or stopped by Esc or an API error | Idle |
+
+At `detail = "generic"` the member list of a server shows the agent, for example `Claude
+Code`. At the other levels it shows the name of the Discord application, so a project name
+never ends up there.
 
 Running several sessions at once? The card follows **the terminal window you are
 looking at**, and appends `+2 more` for the rest. Switch windows and the card switches
@@ -357,6 +369,7 @@ If Discord is closed, the daemon keeps running and reconnects when it comes back
 | `agent-presence doctor` | Diagnose a card that is not appearing |
 | `agent-presence update` | Upgrade through whatever installed the binary |
 | `agent-presence update --check` | Report what is available, install nothing |
+| `agent-presence restart` | Replace the daemon, or start one |
 | `agent-presence stop` | Stop the daemon |
 | `agent-presence debug-activity` | Push a test card, to check the Discord link |
 
@@ -391,7 +404,8 @@ Or export `AGENT_PRESENCE_CLIENT_ID` for a quick test without editing the config
 the browser client has no IPC socket. Check that *Settings → Activity Privacy → Display
 current activity as a status message* is on.
 
-**Card is stuck.** `agent-presence stop`; the next tool call starts a fresh daemon.
+**Card is stuck.** `agent-presence restart`. `status` and `doctor` say so when the daemon
+runs but does not answer.
 
 **Card does not follow the focused window.** macOS needs to have granted
 `agent-presence` Automation access to your terminal — check *System Settings → Privacy
@@ -399,7 +413,7 @@ current activity as a status message* is on.
 device, so two sessions in the same repo can tie.
 
 **Hooks not firing.** Restart the agent after `install` — both read their hook config at
-startup.
+startup. In Codex, also check `/hooks`: entries it does not trust yet are skipped.
 
 ## License
 
