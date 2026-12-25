@@ -397,7 +397,7 @@ fn restart_daemon() {
         return;
     }
 
-    match start_daemon() {
+    match start_updated_daemon() {
         Ok(()) => ui::ok("restarted the daemon on the new binary"),
         // Not fatal: the next hook event starts one anyway, now that any event can.
         Err(e) => ui::warn(&format!(
@@ -406,14 +406,32 @@ fn restart_daemon() {
     }
 }
 
+/// `agent-presence restart`: replace the daemon, or start one if there is none.
+pub fn restart() -> Result<()> {
+    if let Some(pid) = crate::stop_daemon() {
+        if !crate::daemon::await_exit(pid, SHUTDOWN_GRACE) {
+            // Whoever asks for a restart may well have a daemon that no longer reacts.
+            crate::kill_daemon(pid);
+            anyhow::ensure!(
+                crate::daemon::await_exit(pid, SHUTDOWN_GRACE),
+                "daemon {pid} does not exit"
+            );
+        }
+    }
+    start_daemon(Path::new(&crate::install::stable_exe_path()?))
+}
+
 /// Start the installed build, as the resident daemon if the user has one. Starting a plain
 /// one in its place left T3 agents without hooks off the card until the next login.
-pub fn start_daemon() -> Result<()> {
-    let exe = daemon_binary();
-    if crate::autostart::restart(&exe) {
+pub fn start_updated_daemon() -> Result<()> {
+    start_daemon(&daemon_binary())
+}
+
+fn start_daemon(exe: &Path) -> Result<()> {
+    if crate::autostart::restart(exe) {
         return Ok(());
     }
-    crate::daemon::spawn_detached(&exe)
+    crate::daemon::spawn_detached(exe)
 }
 
 /// Which binary to launch the new daemon from.

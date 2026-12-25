@@ -295,7 +295,7 @@ pub async fn run(resident: bool) -> Result<()> {
                 registry.expire(config.idle_timeout);
 
                 // Only worth asking the window server when there is a choice to make.
-                let hint = if config.follow_focus && registry.has_multiple() {
+                let hint = if config.enabled && config.follow_focus && registry.has_multiple() {
                     resolve_focus().await
                 } else {
                     None
@@ -345,7 +345,7 @@ pub async fn run(resident: bool) -> Result<()> {
                     let install = tokio::task::spawn_blocking(crate::update::auto_install_if_available);
                     if install.await.unwrap_or(false) {
                         clear_card(presence_tx, presence).await;
-                        return tokio::task::spawn_blocking(crate::update::start_daemon).await?;
+                        return tokio::task::spawn_blocking(crate::update::start_updated_daemon).await?;
                     }
                 }
                 tokio::task::spawn_blocking(crate::update::refresh_if_stale);
@@ -787,7 +787,10 @@ pub fn running_pid() -> Option<u32> {
     process_alive(pid).then_some(pid)
 }
 
-/// Block until `pid` is gone, or `budget` runs out. Returns whether it actually exited.
+/// Block until the daemon `pid` is gone, or `budget` runs out. Returns whether it is.
+///
+/// Gone means it let go of the lock, which is what a successor waits for and the last thing
+/// a daemon does. The process itself can stay in the table until its parent collects it.
 ///
 /// A stopped daemon does not die at the instant it is signalled: it still has to clear
 /// the Discord card, which is a round trip to a socket that may not answer. Starting a
@@ -795,13 +798,13 @@ pub fn running_pid() -> Option<u32> {
 /// nothing is left running at all — the exact failure `update` used to report as success.
 pub fn await_exit(pid: u32, budget: Duration) -> bool {
     let deadline = std::time::Instant::now() + budget;
-    while std::time::Instant::now() < deadline {
-        if !process_alive(pid) {
-            return true;
+    while running_pid() == Some(pid) {
+        if std::time::Instant::now() >= deadline {
+            return false;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    !process_alive(pid)
+    true
 }
 
 #[cfg(unix)]

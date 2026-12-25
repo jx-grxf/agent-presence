@@ -22,16 +22,25 @@ const CLAUDE_EVENTS: &[&str] = &[
     "SessionStart",
     "UserPromptSubmit",
     "PreToolUse",
+    "PostToolUse",
     "PermissionRequest",
     "Notification",
     "SubagentStart",
     "SubagentStop",
     "PreCompact",
+    "PostCompact",
     "Stop",
+    // A turn cut short by Esc or an API error ends without a `Stop`.
+    "StopFailure",
+    "Interrupt",
     "SessionEnd",
 ];
 
-/// Codex's event set, which differs from Claude's only in lacking `Notification`.
+/// Tools that wait for the user. Only for these does the end of a call say anything the
+/// next event would not, so `PostToolUse` is limited to them.
+const WAITING_TOOLS: &str = "AskUserQuestion|ExitPlanMode";
+
+/// Codex has no `Notification` and `StopFailure`, and no tools like the above.
 const CODEX_EVENTS: &[&str] = &[
     "SessionStart",
     "UserPromptSubmit",
@@ -40,7 +49,9 @@ const CODEX_EVENTS: &[&str] = &[
     "SubagentStart",
     "SubagentStop",
     "PreCompact",
+    "PostCompact",
     "Stop",
+    "Interrupt",
     "SessionEnd",
 ];
 
@@ -178,6 +189,7 @@ pub fn run(uninstall: bool, only: Option<Agent>) -> Result<()> {
     let results = apply(uninstall, only)?;
     drop(spinner);
 
+    let codex_changed = results.contains(&(Agent::Codex, Outcome::Changed));
     let mut touched = 0;
     for (agent, outcome) in results {
         let path = config_file(agent);
@@ -218,6 +230,12 @@ pub fn run(uninstall: bool, only: Option<Agent>) -> Result<()> {
     ui::heading("Next");
     if touched > 0 {
         ui::field("1", "restart the agent — it reads hooks at startup");
+        if codex_changed {
+            ui::field(
+                "",
+                "in Codex, run /hooks and trust the new entries — it skips them until then",
+            );
+        }
     }
     ui::field(
         "2",
@@ -381,7 +399,7 @@ fn add_hooks(root: &mut Value, agent: Agent) -> Result<bool> {
 
     let mut changed = false;
     for event in events {
-        let entry = hook_entry(agent, &exe);
+        let entry = hook_entry(agent, &exe, event);
         let list = hooks.entry(*event).or_insert_with(|| json!([]));
         let Some(list) = list.as_array_mut() else {
             continue;
@@ -409,7 +427,7 @@ fn add_hooks(root: &mut Value, agent: Agent) -> Result<bool> {
     Ok(changed)
 }
 
-fn hook_entry(agent: Agent, exe: &str) -> Value {
+fn hook_entry(agent: Agent, exe: &str, event: &str) -> Value {
     // A single command string, not Claude Code's exec form: Cursor loads the hooks from
     // ~/.claude/settings.json too but drops `args`, so it ran the bare binary, got the
     // setup wizard on stdout instead of JSON and blocked every tool call.
@@ -422,6 +440,9 @@ fn hook_entry(agent: Agent, exe: &str) -> Value {
         "command": format!("\"{exe}\" hook --agent {name}"),
         "timeout": 5
     });
+    if event == "PostToolUse" {
+        return json!({ "matcher": WAITING_TOOLS, "hooks": [handler] });
+    }
     json!({ "hooks": [handler] })
 }
 
@@ -815,6 +836,7 @@ mod tests {
         let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/plugin/hooks/hooks.json");
         let root: Value =
             serde_json::from_str(&std::fs::read_to_string(manifest).unwrap()).unwrap();
+        assert_eq!(root["hooks"]["PostToolUse"][0]["matcher"], WAITING_TOOLS);
         for groups in root["hooks"].as_object().unwrap().values() {
             for handler in groups[0]["hooks"].as_array().unwrap() {
                 assert!(handler["args"].is_null(), "Cursor ignores an args array");

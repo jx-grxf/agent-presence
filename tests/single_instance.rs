@@ -382,6 +382,20 @@ fn a_daemon_that_does_not_answer_is_reported_as_such() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn restart_replaces_the_daemon() {
+    let sandbox = Sandbox::new("restart");
+    let mut daemon = sandbox.spawn_daemon();
+    wait_until_locked(&sandbox, &mut daemon);
+    sandbox.answers();
+    let output = sandbox.run(&["restart"]);
+    let replaced = settle_to(std::slice::from_mut(&mut daemon), 0) == 0;
+    reap(std::slice::from_mut(&mut daemon));
+    sandbox.run(&["stop"]);
+    assert!(replaced && output.contains("daemon running"), "{output}");
+}
+
 /// Just enough of Discord to accept a card.
 #[cfg(unix)]
 mod fake_discord {
@@ -473,11 +487,10 @@ fn a_stop_during_a_focus_query_is_not_lost() {
     use std::os::unix::fs::PermissionsExt;
 
     let sandbox = Sandbox::new("signal");
-    std::fs::write(
-        sandbox.0.join("config.toml"),
-        "enabled = false\nupdate_check = false\n",
-    )
-    .unwrap();
+    std::fs::write(sandbox.0.join("config.toml"), "update_check = false\n").unwrap();
+    // The query only runs while the card is on. This stands in for Discord and never
+    // answers, so nothing reaches the real one.
+    let _discord = std::os::unix::net::UnixListener::bind(sandbox.0.join("discord-ipc-0")).unwrap();
     let marker = sandbox.0.join("querying");
     let query = sandbox.0.join("lsappinfo");
     std::fs::write(
@@ -489,7 +502,10 @@ fn a_stop_during_a_focus_query_is_not_lost() {
 
     let path = format!("{}:{}", sandbox.0.display(), std::env::var("PATH").unwrap());
     let mut daemon = Command::new(env!("CARGO_BIN_EXE_agent-presence"));
-    daemon.arg("daemon").env("PATH", path);
+    daemon
+        .arg("daemon")
+        .env("PATH", path)
+        .env("XDG_RUNTIME_DIR", &sandbox.0);
     let mut daemon = sandbox.spawn(daemon);
     wait_until_locked(&sandbox, &mut daemon);
     sandbox.answers();

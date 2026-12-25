@@ -174,7 +174,8 @@ fn is_loaded() -> bool {
 /// Start the resident daemon again after an update, the way the login item would.
 /// Returns false when there is none, and an ordinary daemon is the right one to start.
 pub fn restart(exe: &std::path::Path) -> bool {
-    if !is_installed() {
+    // The login item runs in the default home, so it is not the daemon of an isolated one.
+    if !is_installed() || std::env::var_os("AGENT_PRESENCE_HOME").is_some() {
         return false;
     }
     #[cfg(target_os = "macos")]

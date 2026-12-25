@@ -115,6 +115,9 @@ pub enum Activity {
     Reading,
     Researching,
     Delegating,
+    /// Calling a tool of an MCP server. Which one stays off the card: server names can
+    /// give away a client or an employer.
+    UsingTools,
     Compacting,
     AwaitingApproval,
     /// The agent asked the user a question and is waiting for the answer.
@@ -134,6 +137,7 @@ impl Activity {
             Activity::Reading => "Reading code",
             Activity::Researching => "Researching",
             Activity::Delegating => "Delegating to subagents",
+            Activity::UsingTools => "Using tools",
             Activity::Compacting => "Compacting context",
             Activity::AwaitingApproval => "Waiting for approval",
             Activity::AwaitingInput => "Waiting for input",
@@ -189,14 +193,19 @@ impl HookEvent {
             "SessionStart" => EventKind::SessionStart,
             "SessionEnd" => EventKind::SessionEnd,
             "UserPromptSubmit" => EventKind::Activity(Activity::Thinking),
-            "Stop" => EventKind::Activity(Activity::Idle),
+            // Only the first of them fires for a turn that ran to its end.
+            "Stop" | "StopFailure" | "Interrupt" => EventKind::Activity(Activity::Idle),
             "PreToolUse" => EventKind::Activity(classify_tool(tool_name)),
             // Codex names this event directly; Claude Code routes it through Notification.
-            "PermissionRequest" => EventKind::Activity(Activity::AwaitingApproval),
+            "PermissionRequest" => EventKind::Activity(match classify_tool(tool_name) {
+                Activity::AwaitingInput => Activity::AwaitingInput,
+                _ => Activity::AwaitingApproval,
+            }),
+            // Subscribed only for tools that wait for the user, who has now answered.
+            "PostToolUse" => EventKind::Activity(Activity::Thinking),
             "Notification" => match raw["notification_type"].as_str() {
-                Some("permission_prompt") | Some("elicitation_dialog") => {
-                    EventKind::Activity(Activity::AwaitingApproval)
-                }
+                Some("permission_prompt") => EventKind::Activity(Activity::AwaitingApproval),
+                Some("elicitation_dialog") => EventKind::Activity(Activity::AwaitingInput),
                 Some("idle_prompt") => EventKind::Activity(Activity::Idle),
                 _ => EventKind::Ignored,
             },
@@ -237,13 +246,15 @@ impl HookEvent {
 }
 
 fn classify_tool(tool_name: &str) -> Activity {
-    // MCP tools arrive as `mcp__<server>__<tool>`; treat them as generic work.
     match tool_name {
         "Edit" | "Write" | "NotebookEdit" | "MultiEdit" | "apply_patch" => Activity::Editing,
-        "Bash" | "BashOutput" | "shell" | "local_shell" => Activity::RunningCommands,
+        "Bash" | "BashOutput" | "PowerShell" | "shell" | "local_shell" => Activity::RunningCommands,
         "Read" | "Grep" | "Glob" | "read_file" | "LSP" => Activity::Reading,
         "WebSearch" | "WebFetch" | "web_search" => Activity::Researching,
-        "Task" | "Agent" | "Workflow" => Activity::Delegating,
+        "Task" | "Agent" | "Workflow" | "spawn_agent" => Activity::Delegating,
+        "AskUserQuestion" => Activity::AwaitingInput,
+        "ExitPlanMode" => Activity::AwaitingApproval,
+        _ if tool_name.starts_with("mcp__") => Activity::UsingTools,
         _ => Activity::Thinking,
     }
 }
@@ -258,7 +269,9 @@ fn classify_tool(tool_name: &str) -> Activity {
 /// of trying to recognize secrets in free-form text, which never holds up.
 fn extract_target(tool_name: &str, input: &serde_json::Value) -> Option<String> {
     let label = match tool_name {
-        "Bash" | "shell" | "local_shell" => command_label(input["command"].as_str()?)?,
+        "Bash" | "PowerShell" | "shell" | "local_shell" => {
+            command_label(input["command"].as_str()?)?
+        }
         "WebFetch" => host_of(input["url"].as_str()?)?,
         // A search query is prose the user never meant to publish, and it has no safe
         // reduction — there is no "harmless part" of it. The card just says
@@ -439,6 +452,47 @@ mod tests {
         );
     }
 
+    fn activity(event: &str, tool: &str) -> EventKind {
+        let json = format!(
+            r#"{{"hook_event_name":"{event}","session_id":"s","tool_name":"{tool}","tool_input":{{}}}}"#
+        );
+        parse(Agent::Claude, &json).kind
+    }
+
+    #[test]
+    fn a_turn_that_was_cut_short_is_over() {
+        for event in ["Stop", "StopFailure", "Interrupt"] {
+            assert_eq!(
+                activity(event, ""),
+                EventKind::Activity(Activity::Idle),
+                "{event}"
+            );
+        }
+    }
+
+    #[test]
+    fn waiting_for_the_user_is_not_thinking() {
+        for (event, tool, expected) in [
+            ("PreToolUse", "AskUserQuestion", Activity::AwaitingInput),
+            (
+                "PermissionRequest",
+                "AskUserQuestion",
+                Activity::AwaitingInput,
+            ),
+            ("PostToolUse", "AskUserQuestion", Activity::Thinking),
+            ("PreToolUse", "ExitPlanMode", Activity::AwaitingApproval),
+            ("PermissionRequest", "Bash", Activity::AwaitingApproval),
+            ("PreToolUse", "mcp__acme__search", Activity::UsingTools),
+        ] {
+            assert_eq!(
+                activity(event, tool),
+                EventKind::Activity(expected),
+                "{event} {tool}"
+            );
+        }
+        assert!(!Activity::UsingTools.verb().contains("acme"));
+    }
+
     #[test]
     fn command_labels_carry_no_data() {
         for (command, label) in [
@@ -599,7 +653,7 @@ mod tests {
             Agent::Claude,
             r#"{"hook_event_name":"PreToolUse","session_id":"s","tool_name":"mcp__railway__deploy","tool_input":{}}"#,
         );
-        assert_eq!(e.kind, EventKind::Activity(Activity::Thinking));
+        assert_eq!(e.kind, EventKind::Activity(Activity::UsingTools));
         assert_eq!(e.target, None);
     }
 }

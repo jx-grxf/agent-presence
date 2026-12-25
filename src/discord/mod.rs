@@ -26,13 +26,16 @@ const FIELD_MAX: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
 pub struct Activity {
-    /// 0 = "Playing". The only type a non-verified app may set over IPC.
+    /// 0 = "Playing". IPC also takes 2 (listening), 3 (watching) and 5 (competing).
     #[serde(rename = "type")]
     pub kind: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub details: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
+    /// Which line the member list shows. Left out, it is the name of the application.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_display_type: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timestamps: Option<Timestamps>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -40,6 +43,9 @@ pub struct Activity {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub buttons: Option<Vec<Button>>,
 }
+
+/// `status_display_type` for the `details` line.
+pub const SHOW_DETAILS: u8 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
 pub struct Timestamps {

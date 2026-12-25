@@ -41,7 +41,7 @@ pub struct Config {
     /// Master switch, so presence can be turned off without uninstalling hooks.
     pub enabled: bool,
     /// With several sessions live, show the one in the terminal window you are looking
-    /// at. Turn off to always show the most recently active session instead.
+    /// at. Turn off to keep the current session until another is 10 s fresher.
     pub follow_focus: bool,
     /// Let the daemon ask GitHub once a day whether a newer release exists, so `status`
     /// and `doctor` can say so. Nothing is installed unless `auto_update` says so.

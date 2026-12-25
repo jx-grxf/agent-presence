@@ -115,7 +115,12 @@ impl Registry {
                         started: now,
                         last_seen: now,
                     });
-                entry.activity = activity;
+                // Claude Code announces a question once more as a permission prompt.
+                let same_question = entry.activity == Activity::AwaitingInput
+                    && activity == Activity::AwaitingApproval;
+                if !same_question {
+                    entry.activity = activity;
+                }
                 entry.last_seen = now;
                 entry.target = event.target;
                 // Later events carry the authoritative model/cwd; SessionStart may not.
@@ -237,7 +242,6 @@ impl Registry {
         out
     }
 
-    /// Drop sessions whose agent died without firing `SessionEnd`.
     /// Note when a T3 session's work began, as it leaves the registry.
     fn remember_stretch(&mut self, session: &Session) {
         if let Some(thread) = &session.t3_thread {
@@ -254,6 +258,7 @@ impl Registry {
             .map_or_else(unix_now, |(started, _)| *started)
     }
 
+    /// Drop sessions whose agent died without firing `SessionEnd`.
     pub fn expire(&mut self, idle_timeout: Duration) -> usize {
         let now = Instant::now();
         self.t3_stretches
@@ -405,6 +410,20 @@ mod tests {
         assert_eq!(r.len(), 1);
         r.apply(ev("a", EventKind::SessionEnd));
         assert!(r.is_empty());
+    }
+
+    #[test]
+    fn a_question_is_not_relabelled_as_an_approval() {
+        let mut r = Registry::default();
+        for (event, shown) in [
+            (Activity::AwaitingInput, Activity::AwaitingInput),
+            (Activity::AwaitingApproval, Activity::AwaitingInput),
+            (Activity::RunningCommands, Activity::RunningCommands),
+            (Activity::AwaitingApproval, Activity::AwaitingApproval),
+        ] {
+            r.apply(ev("a", EventKind::Activity(event)));
+            assert_eq!(r.snapshot().unwrap().primary.activity, shown);
+        }
     }
 
     #[test]

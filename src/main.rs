@@ -26,7 +26,7 @@ pub const DEFAULT_CLIENT_ID: &str = "1528707412352172162";
 #[command(
     name = "agent-presence",
     version,
-    about = "Discord Rich Presence for Claude Code and Codex"
+    about = "Discord Rich Presence for Claude Code, Codex and T3 Code"
 )]
 struct Cli {
     /// Bare `agent-presence` runs setup. Homebrew's sandbox forbids a formula from
@@ -71,6 +71,8 @@ enum Command {
     Doctor,
     /// Stop a running daemon.
     Stop,
+    /// Replace the running daemon, or start one.
+    Restart,
     /// Upgrade to the newest release through whatever installed this binary.
     Update {
         /// Report what is available and exit, without installing anything.
@@ -90,9 +92,19 @@ enum Command {
     },
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let Some(command) = Cli::parse().command else {
+fn main() -> Result<()> {
+    let command = Cli::parse().command;
+    // One thread is plenty for the hook and the daemon, and starting one per core was half
+    // of what a hook cost. The settings menu blocks its thread while it waits for a key.
+    let mut runtime = match command {
+        Some(Command::Config) => tokio::runtime::Builder::new_multi_thread(),
+        _ => tokio::runtime::Builder::new_current_thread(),
+    };
+    runtime.enable_all().build()?.block_on(run(command))
+}
+
+async fn run(command: Option<Command>) -> Result<()> {
+    let Some(command) = command else {
         // Piped stdin means a hook runner started us and dropped the arguments. Printing
         // the wizard there puts text where JSON is expected, and Cursor blocks the tool.
         if !std::io::stdin().is_terminal() {
@@ -120,6 +132,7 @@ async fn main() -> Result<()> {
         Command::Off => set_enabled(false)?,
         Command::Doctor => doctor().await?,
         Command::Stop => stop(),
+        Command::Restart => restart().await?,
         Command::Update { check } => update::run(check)?,
         Command::DebugActivity {
             details,
@@ -295,7 +308,7 @@ fn describe_t3(config: &config::Config) -> String {
 
 fn warn_silent(pid: u32) {
     ui::warn(&format!(
-        "pid {pid} is running but not answering — run `agent-presence stop`, the next tool call starts a new one"
+        "pid {pid} is running but not answering — run `agent-presence restart`"
     ));
 }
 
@@ -534,6 +547,33 @@ pub fn stop_daemon() -> Option<u32> {
             .output();
     }
     Some(pid)
+}
+
+/// End a daemon that ignored `stop_daemon`.
+pub fn kill_daemon(pid: u32) {
+    #[cfg(unix)]
+    unsafe {
+        terminate(pid as i32, 9);
+    }
+    // `stop_daemon` already uses force there.
+    #[cfg(windows)]
+    let _ = pid;
+}
+
+async fn restart() -> Result<()> {
+    update::restart()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if let daemon::Health::Answering(pid, _) = daemon::health().await {
+            println!("daemon running (pid {pid}), the card returns with the next tool call");
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    anyhow::bail!(
+        "the new daemon does not answer, see {}",
+        config::log_path().display()
+    )
 }
 
 #[cfg(unix)]

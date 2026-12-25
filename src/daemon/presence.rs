@@ -11,7 +11,7 @@ use globset::GlobSet;
 use std::path::Path;
 
 /// `hidden` is compiled by the caller and reused across ticks — building it here meant
-/// recompiling every glob in the config twice a second, and once per TUI frame.
+/// recompiling every glob in the config every two seconds, and once per TUI frame.
 pub fn build(snapshot: &Snapshot, config: &Config, hidden: &GlobSet) -> discord::Activity {
     let session = &snapshot.primary;
     let detail = effective_detail(session.cwd.as_deref(), config, hidden);
@@ -68,6 +68,10 @@ pub fn build(snapshot: &Snapshot, config: &Config, hidden: &GlobSet) -> discord:
         kind: 0,
         details: Some(details),
         state: Some(state),
+        // "Claude Code" in the member list says more than the application's "Agent". Only
+        // while that line cannot be a project name: far more people see the list than
+        // ever open the card.
+        status_display_type: (detail == Detail::Generic).then_some(discord::SHOW_DETAILS),
         timestamps: Some(Timestamps {
             start: Some(snapshot.oldest_start_unix),
         }),
@@ -241,6 +245,16 @@ mod tests {
         );
         assert_eq!(a.details.as_deref(), Some("Claude Code"));
         assert_eq!(a.state.as_deref(), Some("Editing code · Opus 4.8"));
+    }
+
+    #[test]
+    fn the_member_list_never_shows_a_project() {
+        let shown = |config: &Config| {
+            build(&snapshot("/w/secret", 0), config, &hidden(config)).status_display_type
+        };
+        assert_eq!(shown(&Config::default()), Some(discord::SHOW_DETAILS));
+        assert_eq!(shown(&hiding(&[])), None);
+        assert_eq!(shown(&hiding(&["/w/secret"])), Some(discord::SHOW_DETAILS));
     }
 
     fn hiding(patterns: &[&str]) -> Config {
