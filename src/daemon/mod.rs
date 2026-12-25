@@ -183,10 +183,16 @@ impl LiveConfig {
             return;
         }
         self.stamp = stamp;
-        let config = Config::load();
-        self.hidden = config.hidden_matcher();
-        self.config = config;
-        tracing::info!("config reloaded");
+        // Half-saved or mistyped: the last good config is closer to what the user wants
+        // than the defaults, which would switch a hidden card back on.
+        match Config::try_load() {
+            Ok(config) => {
+                self.hidden = config.hidden_matcher();
+                self.config = config;
+                tracing::info!("config reloaded");
+            }
+            Err(e) => tracing::warn!("keeping the previous config: {e:#}"),
+        }
     }
 }
 

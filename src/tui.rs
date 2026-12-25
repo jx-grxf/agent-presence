@@ -181,7 +181,7 @@ pub async fn run() -> Result<()> {
         );
     }
 
-    let config = Config::load();
+    let config = Config::try_load()?;
     // Probed before the screen is taken over: an async call inside a draw callback is not
     // possible, and neither answer changes often enough to matter.
     let discord = crate::probe_discord().await;

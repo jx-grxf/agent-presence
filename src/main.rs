@@ -3,6 +3,7 @@ mod config;
 mod daemon;
 mod discord;
 mod event;
+mod git;
 mod hook;
 mod install;
 mod ipc;
@@ -175,7 +176,7 @@ pub async fn probe_discord() -> Option<String> {
 ///
 /// Takes effect on the daemon's next tick, because it reloads the file it just wrote.
 fn set_enabled(enabled: bool) -> Result<()> {
-    let mut config = config::Config::load();
+    let mut config = config::Config::try_load()?;
     let already = config.enabled == enabled;
     config.enabled = enabled;
     config.save()?;

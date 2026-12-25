@@ -96,7 +96,7 @@ pub fn run(discord: Option<String>) -> Result<()> {
 
     let mut wizard = Wizard {
         step: Step::Welcome,
-        config: Config::load(),
+        config: Config::try_load()?,
         detected,
         installed: None,
         t3_detected: crate::t3::is_installed(),

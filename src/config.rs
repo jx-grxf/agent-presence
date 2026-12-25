@@ -95,7 +95,9 @@ impl Config {
         }
     }
 
-    fn try_load() -> Result<Self> {
+    /// As `load`, but an unreadable file is an error. For everything that saves the config
+    /// again: saving the defaults would wipe the user's `hidden_paths` over a typo.
+    pub fn try_load() -> Result<Self> {
         let path = config_path();
         if !path.exists() {
             return Ok(Self::default());
@@ -136,11 +138,17 @@ impl Config {
     pub fn hidden_matcher(&self) -> GlobSet {
         let mut builder = GlobSetBuilder::new();
         for pattern in &self.hidden_paths {
-            match compile_glob(pattern) {
-                Ok(g) => {
-                    builder.add(g);
+            // `~/work/` and `~/work/**` both mean the directory itself as well.
+            let directory = pattern.trim_end_matches("/**").trim_end_matches('/');
+            for pattern in [pattern.as_str(), directory] {
+                match compile_glob(pattern) {
+                    Ok(g) => {
+                        builder.add(g);
+                    }
+                    Err(e) => {
+                        tracing::warn!("ignoring invalid hidden_paths glob {pattern:?}: {e:#}")
+                    }
                 }
-                Err(e) => tracing::warn!("ignoring invalid hidden_paths glob {pattern:?}: {e:#}"),
             }
         }
         builder.build().unwrap_or_else(|_| GlobSet::empty())

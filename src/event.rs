@@ -292,26 +292,77 @@ fn file_label(raw: &str) -> Option<String> {
     plain_word_of_len(name, 60).map(str::to_owned)
 }
 
+/// Programs whose first argument is a fixed vocabulary, so it names an action. Anywhere
+/// else it is data: `ssh prod-db`, `cd acme-corp`, `echo hunter2`.
+const HAS_SUBCOMMANDS: &[&str] = &[
+    "brew",
+    "cargo",
+    "docker",
+    "dotnet",
+    "gh",
+    "git",
+    "go",
+    "kubectl",
+    "npm",
+    "pip",
+    "swift",
+    "terraform",
+    "uv",
+];
+
 /// `git push origin main 2>&1 | tail -3` → `git push`.
 ///
-/// Only the program and, when it is a plain word, its subcommand survive. Arguments are
+/// Only the program and, for a few known ones, its subcommand survive. Arguments are
 /// dropped wholesale: they are where the tokens, hosts, paths and connection strings
 /// live, and `git push` is what is worth reading on the card anyway.
 fn command_label(command: &str) -> Option<String> {
-    let mut words = command
-        .lines()
-        .next()?
-        .split_whitespace()
-        // Leading `KEY=value` assignments are a common way to hand a secret to a single
-        // command. Step over them to reach the program itself.
-        .skip_while(|w| w.contains('='));
+    let words = leading_words(command.lines().next()?)?;
+    let mut words = words.iter().map(String::as_str);
 
     // Through `file_name`, so `./scripts/deploy.sh` cannot carry the directories above it.
     let program = plain_word(std::path::Path::new(words.next()?).file_name()?.to_str()?)?;
-    Some(match words.next().and_then(plain_word) {
+    let subcommand = words
+        .next()
+        .filter(|_| HAS_SUBCOMMANDS.contains(&program))
+        .and_then(plain_word);
+    Some(match subcommand {
         Some(subcommand) => format!("{program} {subcommand}"),
         None => program.to_string(),
     })
+}
+
+/// The program and its first argument, without the `KEY=value` assignments in front.
+///
+/// Those are a common way to hand a secret to a single command, and a quoted one can
+/// contain spaces, so the words are split the way a shell does it. `None` when a quote
+/// never closes, because then there is no telling where the secret ends.
+fn leading_words(line: &str) -> Option<Vec<String>> {
+    let mut words: Vec<String> = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    let mut chars = line.chars();
+    loop {
+        let c = chars.next();
+        match (c, quote) {
+            (None, Some(_)) => return None,
+            (Some(c), Some(q)) if c == q => quote = None,
+            (Some('\\'), q) if q != Some('\'') => word.extend(chars.next()),
+            (Some(c), Some(_)) => word.push(c),
+            (Some(c @ ('"' | '\'')), None) => quote = Some(c),
+            (Some(c), None) if !c.is_whitespace() => word.push(c),
+            // The end of a word, or of the line.
+            (_, None) => {
+                let assignment = words.is_empty() && word.contains('=');
+                if !word.is_empty() && !assignment {
+                    words.push(std::mem::take(&mut word));
+                }
+                word.clear();
+                if c.is_none() || words.len() == 2 {
+                    return Some(words);
+                }
+            }
+        }
+    }
 }
 
 /// A bare word: letters, digits, `.`, `-`, `_`. Anything else — a path, a flag, a URL, an
@@ -386,6 +437,24 @@ mod tests {
             Some("cargo test"),
             "only the first line"
         );
+    }
+
+    #[test]
+    fn command_labels_carry_no_data() {
+        for (command, label) in [
+            (
+                r#"DB_PASSWORD="correct horse battery" ./deploy.sh"#,
+                Some("deploy.sh"),
+            ),
+            (r"TOKEN='a b' KEY=c\ d cargo test", Some("cargo test")),
+            (r#"TOKEN="never closed ./deploy.sh"#, None),
+            ("cd acme-corp", Some("cd")),
+            ("ssh prod-db", Some("ssh")),
+            ("echo hunter2", Some("echo")),
+            ("git push origin main", Some("git push")),
+        ] {
+            assert_eq!(command_label(command).as_deref(), label, "{command}");
+        }
     }
 
     /// Everything below is a thing that used to reach Discord verbatim. The assertion

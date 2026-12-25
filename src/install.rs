@@ -281,26 +281,56 @@ fn report_t3(uninstall: bool) {
 }
 
 fn read_json(path: &Path) -> Result<Value> {
-    match std::fs::read_to_string(path) {
-        Ok(text) if text.trim().is_empty() => Ok(json!({})),
-        Ok(text) => serde_json::from_str(&text).with_context(|| {
-            format!(
-                "{} is not valid JSON — fix or move it first",
-                path.display()
-            )
-        }),
-        Err(_) => Ok(json!({})),
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(json!({})),
+        // Anything else is a file with the user's settings in it. Treating it as empty
+        // would replace those settings with nothing but our hooks.
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("cannot read {} — fix or move it first", path.display()))
+        }
+    };
+    if text.trim().is_empty() {
+        return Ok(json!({}));
     }
+    serde_json::from_str(&text).with_context(|| {
+        format!(
+            "{} is not valid JSON — fix or move it first",
+            path.display()
+        )
+    })
 }
 
 fn write_json(path: &Path, value: &Value) -> Result<()> {
+    use std::io::Write;
+
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    // Settings are often a symlink into a dotfiles repository. Renaming over the link
+    // would leave a plain file here and the repository out of date.
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     // Write via a temp file so an interrupted write cannot truncate the user's settings.
     let tmp = path.with_extension("agent-presence.tmp");
-    std::fs::write(&tmp, format!("{}\n", serde_json::to_string_pretty(value)?))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))?;
+    let _ = std::fs::remove_file(&tmp);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    let existing = std::fs::metadata(&path).ok();
+    #[cfg(unix)]
+    if existing.is_some() {
+        // These files can hold API keys, so the copy must not be readable by others even
+        // for the moment before it gets the original's permissions.
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp)?;
+    file.write_all(format!("{}\n", serde_json::to_string_pretty(value)?).as_bytes())?;
+    if let Some(meta) = existing {
+        std::fs::set_permissions(&tmp, meta.permissions())?;
+    }
+    drop(file);
+    std::fs::rename(&tmp, &path).with_context(|| format!("writing {}", path.display()))?;
     Ok(())
 }
 
@@ -357,9 +387,17 @@ fn add_hooks(root: &mut Value, agent: Agent) -> Result<bool> {
             continue;
         };
 
-        // Replace an older entry of ours in place, so upgrading a moved binary works.
+        // Replace an older entry of ours in place, so upgrading a moved binary works. A
+        // group can also hold the user's own handlers, and those are not ours to touch.
         if let Some(existing) = list.iter_mut().find(|m| matcher_is_ours(m)) {
-            if *existing != entry {
+            let handlers = existing["hooks"].as_array_mut();
+            if let Some(handlers) = handlers.filter(|h| !h.iter().all(handler_is_ours)) {
+                let ours = handlers.iter_mut().find(|h| handler_is_ours(h));
+                if let Some(ours) = ours.filter(|h| **h != entry["hooks"][0]) {
+                    *ours = entry["hooks"][0].clone();
+                    changed = true;
+                }
+            } else if *existing != entry {
                 *existing = entry;
                 changed = true;
             }
@@ -395,21 +433,25 @@ fn matcher_is_ours(matcher: &Value) -> bool {
         .unwrap_or(false)
 }
 
-/// Identify our entries by the `hook --agent <x>` invocation signature rather than by
-/// the binary's file name, so a renamed or relocated binary still uninstalls cleanly.
+/// Ours if it runs our binary, wherever that lives. The arguments do not count: another
+/// tool may well have a `hook --agent` of its own.
 fn handler_is_ours(handler: &Value) -> bool {
-    let command = handler["command"].as_str().unwrap_or_default();
-    if command.contains("agent-presence") || command.contains("agent_presence") {
-        return true;
-    }
-    let exec_form = handler["args"]
-        .as_array()
-        .map(|args| {
-            let joined: Vec<&str> = args.iter().filter_map(Value::as_str).collect();
-            joined.contains(&"hook") && joined.contains(&"--agent")
-        })
-        .unwrap_or(false);
-    exec_form || (command.contains("hook") && command.contains("--agent"))
+    let command = handler["command"].as_str().unwrap_or_default().trim();
+    // Cut by the known arguments, not at the first space, because older installs wrote
+    // paths with spaces in them unquoted.
+    let program = [" hook --agent claude", " hook --agent codex"]
+        .iter()
+        .find_map(|args| command.strip_suffix(args))
+        .unwrap_or(command)
+        .trim_matches('"');
+    let name = program
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .replace('_', "-");
+    let name = name.strip_suffix(".exe").unwrap_or(&name);
+    // The suffix covers a release archive's `agent-presence-v0.5.0-…`.
+    name == "agent-presence" || name.starts_with("agent-presence-")
 }
 
 /// Strip our entries and tidy up any containers we emptied.
@@ -421,9 +463,16 @@ fn remove_hooks(root: &mut Value) -> bool {
     let mut changed = false;
     for (_event, list) in hooks.iter_mut() {
         if let Some(list) = list.as_array_mut() {
-            let before = list.len();
-            list.retain(|m| !matcher_is_ours(m));
-            changed |= list.len() != before;
+            list.retain_mut(|matcher| {
+                let Some(handlers) = matcher["hooks"].as_array_mut() else {
+                    return true;
+                };
+                let before = handlers.len();
+                handlers.retain(|h| !handler_is_ours(h));
+                let removed = handlers.len() != before;
+                changed |= removed;
+                !(removed && handlers.is_empty())
+            });
         }
     }
     hooks.retain(|_, list| !list.as_array().map(|a| a.is_empty()).unwrap_or(false));
@@ -488,6 +537,86 @@ mod tests {
             root["hooks"].get("SessionStart").is_none(),
             "emptied events are pruned"
         );
+    }
+
+    #[test]
+    fn handlers_sharing_a_group_with_ours_survive() {
+        let linter = json!({"type": "command", "command": "/usr/local/bin/my-linter"});
+        let other = json!({"type": "command", "command": "othertool hook --agent claude"});
+        let ours = json!({"type": "command", "command": "/old/agent-presence hook --agent claude"});
+        let mut root = json!({
+            "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [linter, ours, other]}]}
+        });
+
+        assert!(add_hooks(&mut root, Agent::Claude).unwrap());
+        let group = &root["hooks"]["PreToolUse"][0];
+        assert_eq!(group["matcher"], "Bash");
+        assert_eq!(group["hooks"][0], linter);
+        assert_ne!(group["hooks"][1], ours, "ours moves to the new binary");
+        assert_eq!(group["hooks"][2], other);
+        assert!(!add_hooks(&mut root, Agent::Claude).unwrap(), "idempotent");
+
+        assert!(remove_hooks(&mut root));
+        assert_eq!(
+            root["hooks"]["PreToolUse"],
+            json!([{"matcher": "Bash", "hooks": [linter, other]}])
+        );
+    }
+
+    #[test]
+    fn recognises_our_binary_however_it_was_written() {
+        for command in [
+            "agent-presence hook --agent claude",
+            "\"/opt/homebrew/bin/agent-presence\" hook --agent codex",
+            "/Users/me/My Tools/agent-presence hook --agent claude",
+            "\"C:\\Users\\me\\scoop\\shims\\agent-presence.exe\" hook --agent claude",
+        ] {
+            assert!(handler_is_ours(&json!({"command": command})), "{command}");
+        }
+        for command in [
+            "othertool hook --agent claude",
+            "/home/me/agent-presence/lint.sh",
+        ] {
+            assert!(!handler_is_ours(&json!({"command": command})), "{command}");
+        }
+    }
+
+    #[test]
+    fn an_unreadable_settings_file_is_refused_not_replaced() {
+        let path = std::env::temp_dir().join(format!("ap-latin1-{}.json", std::process::id()));
+        std::fs::write(&path, b"{\"name\":\"J\xfcrgen\"}").unwrap();
+        let result = read_json(&path);
+        std::fs::remove_file(&path).ok();
+        assert!(result.is_err());
+        assert_eq!(
+            read_json(&path).unwrap(),
+            json!({}),
+            "a missing file is fine"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writing_keeps_a_symlink_and_the_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("ap-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("dotfiles.json");
+        let link = dir.join("settings.json");
+        std::fs::write(&real, "{}").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        write_json(&link, &json!({"model": "opus"})).unwrap();
+        let still_a_link = std::fs::symlink_metadata(&link).unwrap().is_symlink();
+        let mode = std::fs::metadata(&real).unwrap().permissions().mode() & 0o777;
+        let written = std::fs::read_to_string(&real).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert!(still_a_link);
+        assert_eq!(mode, 0o600);
+        assert!(written.contains("opus"));
     }
 
     #[test]
