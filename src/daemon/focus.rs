@@ -57,48 +57,36 @@ pub async fn focused_target() -> Option<FocusHint> {
     // `lsappinfo` reads the frontmost app from Launch Services without an Automation
     // grant, which is what T3 would otherwise cost: an Electron app answers AppleScript
     // only after a second permission prompt.
-    if frontmost_bundle_id()
-        .await
-        .is_some_and(|id| id.starts_with(T3_BUNDLE_PREFIX))
-    {
+    let front = frontmost_bundle_id().await?;
+    if front.starts_with(T3_BUNDLE_PREFIX) {
         return Some(FocusHint::T3);
     }
+    let (kind, script) = terminal_query(&front)?;
+    let value = capture("osascript", &["-e", script]).await?;
+    FocusHint::parse(&format!("{kind}\t{value}"))
+}
 
-    // Each app is guarded by `is running` so the query never launches anything, and by
-    // `frontmost` so a background terminal cannot claim focus. System Events is
-    // deliberately not used: it would require a second, much broader TCC grant.
-    const SCRIPT: &str = r#"
-if application "Ghostty" is running then
-  tell application "Ghostty"
-    if frontmost then
-      try
-        return "cwd	" & (working directory of focused terminal of selected tab of front window)
-      end try
-    end if
-  end tell
-end if
-if application "iTerm2" is running then
-  tell application "iTerm2"
-    if frontmost then
-      try
-        return "tty	" & (tty of current session of current window)
-      end try
-    end if
-  end tell
-end if
-if application "Terminal" is running then
-  tell application "Terminal"
-    if frontmost then
-      try
-        return "tty	" & (tty of selected tab of front window)
-      end try
-    end if
-  end tell
-end if
-return ""
-"#;
-
-    FocusHint::parse(&capture("osascript", &["-e", SCRIPT]).await?)
+/// How to ask a terminal for its focused tab, by bundle identifier.
+///
+/// One script per app: AppleScript needs an app's dictionary to compile a script that
+/// mentions it, so a single script for all of them failed wherever one was missing.
+#[cfg(target_os = "macos")]
+fn terminal_query(bundle_id: &str) -> Option<(&'static str, &'static str)> {
+    Some(match bundle_id {
+        "com.mitchellh.ghostty" => (
+            "cwd",
+            r#"tell application "Ghostty" to get working directory of focused terminal of selected tab of front window"#,
+        ),
+        "com.googlecode.iterm2" => (
+            "tty",
+            r#"tell application "iTerm2" to get tty of current session of current window"#,
+        ),
+        "com.apple.Terminal" => (
+            "tty",
+            r#"tell application "Terminal" to get tty of selected tab of front window"#,
+        ),
+        _ => return None,
+    })
 }
 
 /// Run a command and return what it printed, or `None` if it failed.
@@ -205,6 +193,26 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(!alive(), "the timed-out query is still running");
+    }
+
+    /// Terminal.app is on every Mac, so its script has to compile on every Mac.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_terminal_script_compiles_without_other_terminals() {
+        let (_, script) = terminal_query("com.apple.Terminal").unwrap();
+        let compiled = std::env::temp_dir().join(format!("ap-{}.scpt", std::process::id()));
+        let out = std::process::Command::new("osacompile")
+            .args(["-e", script, "-o"])
+            .arg(&compiled)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file(&compiled);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(terminal_query("com.hnc.Discord").is_none());
     }
 
     #[test]

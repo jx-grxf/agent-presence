@@ -167,6 +167,11 @@ impl DiscordClient {
     /// Push an activity, or `None` to clear the card. Skipped when unchanged.
     pub async fn set_activity(&mut self, activity: Option<Activity>) -> Result<()> {
         let activity = activity.map(Activity::sanitized);
+        // A restarted Discord knows nothing of the card, and an unchanged one sends
+        // nothing that would fail and reveal it.
+        if self.conn.as_mut().is_some_and(|conn| !conn.is_open()) {
+            self.reset();
+        }
         if self.last_sent.as_ref() == Some(&activity) {
             return Ok(());
         }

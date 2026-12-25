@@ -283,11 +283,32 @@ pub fn control_socket_path() -> PathBuf {
     }
 }
 
-#[cfg(unix)]
-fn system_temp_dir() -> PathBuf {
-    std::env::var_os("TMPDIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
+/// The temp directory of this user, whatever `TMPDIR` says.
+///
+/// `nix develop` and some task runners set their own `TMPDIR`. A hook that followed it
+/// looked for the socket where no daemon was listening, and could not start one either,
+/// because the lock is in the config directory and was taken.
+#[cfg(target_os = "macos")]
+pub fn system_temp_dir() -> PathBuf {
+    use std::os::unix::ffi::OsStringExt;
+
+    extern "C" {
+        fn confstr(name: i32, buf: *mut std::os::raw::c_char, len: usize) -> usize;
+    }
+    const DARWIN_USER_TEMP_DIR: i32 = 65537;
+    let mut buf = vec![0u8; 1024];
+    // Returns the length including the terminating NUL, or 0 on failure.
+    let len = unsafe { confstr(DARWIN_USER_TEMP_DIR, buf.as_mut_ptr().cast(), buf.len()) };
+    if len < 2 || len > buf.len() {
+        return PathBuf::from("/tmp");
+    }
+    buf.truncate(len - 1);
+    PathBuf::from(std::ffi::OsString::from_vec(buf))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn system_temp_dir() -> PathBuf {
+    PathBuf::from("/tmp")
 }
 
 /// A short, stable, filename-safe key for an arbitrary string.

@@ -171,6 +171,23 @@ fn is_loaded() -> bool {
     true
 }
 
+/// Start the resident daemon again after an update, the way the login item would.
+/// Returns false when there is none, and an ordinary daemon is the right one to start.
+pub fn restart(exe: &std::path::Path) -> bool {
+    if !is_installed() {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = exe;
+        launchctl(&["kickstart", "-k", &format!("{}/{LABEL}", domain())])
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        crate::daemon::spawn_detached_with(exe, true).is_ok()
+    }
+}
+
 /// Load the entry so the daemon runs now, not only after the next login.
 #[cfg(target_os = "macos")]
 fn start_now(path: &std::path::Path, _exe: &str) {

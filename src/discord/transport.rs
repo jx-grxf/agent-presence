@@ -7,11 +7,16 @@
 use anyhow::{bail, Result};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+/// Discord's answers are a few kilobytes. Anything beyond this is not a frame.
+const MAX_FRAME: usize = 1 << 20;
+
 pub struct Transport {
     #[cfg(unix)]
     inner: tokio::net::UnixStream,
     #[cfg(windows)]
     inner: tokio::net::windows::named_pipe::NamedPipeClient,
+    /// Read while checking the connection, and due before anything still in the socket.
+    pending: Vec<u8>,
 }
 
 impl Transport {
@@ -31,7 +36,10 @@ impl Transport {
         for dir in candidate_dirs() {
             let path = dir.join(format!("discord-ipc-{slot}"));
             if let Ok(inner) = tokio::net::UnixStream::connect(&path).await {
-                return Ok(Self { inner });
+                return Ok(Self {
+                    inner,
+                    pending: Vec::new(),
+                });
             }
         }
         bail!("slot {slot} unavailable")
@@ -41,7 +49,10 @@ impl Transport {
     async fn connect_slot(slot: u8) -> Result<Self> {
         let path = format!(r"\\.\pipe\discord-ipc-{slot}");
         let inner = tokio::net::windows::named_pipe::ClientOptions::new().open(&path)?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            pending: Vec::new(),
+        })
     }
 
     /// Write one frame. The header and body MUST go out in a single write —
@@ -56,16 +67,39 @@ impl Transport {
         Ok(())
     }
 
+    /// Whether Discord is still on the other end. Does not wait.
+    pub fn is_open(&mut self) -> bool {
+        let mut chunk = [0u8; 1024];
+        loop {
+            match self.inner.try_read(&mut chunk) {
+                Ok(0) => return false,
+                Ok(n) if self.pending.len() + n <= MAX_FRAME => {
+                    self.pending.extend_from_slice(&chunk[..n]);
+                }
+                Ok(_) => return false,
+                Err(e) => return e.kind() == std::io::ErrorKind::WouldBlock,
+            }
+        }
+    }
+
+    async fn read_exact(&mut self, buf: &mut [u8]) -> Result<()> {
+        let ready = self.pending.len().min(buf.len());
+        buf[..ready].copy_from_slice(&self.pending[..ready]);
+        self.pending.drain(..ready);
+        self.inner.read_exact(&mut buf[ready..]).await?;
+        Ok(())
+    }
+
     pub async fn read_frame(&mut self) -> Result<(u32, Vec<u8>)> {
         let mut header = [0u8; 8];
-        self.inner.read_exact(&mut header).await?;
+        self.read_exact(&mut header).await?;
         let opcode = u32::from_le_bytes(header[0..4].try_into().unwrap());
         let len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
-        if len > 1 << 20 {
+        if len > MAX_FRAME {
             bail!("discord sent an implausible frame length of {len} bytes");
         }
         let mut body = vec![0u8; len];
-        self.inner.read_exact(&mut body).await?;
+        self.read_exact(&mut body).await?;
         Ok((opcode, body))
     }
 }
@@ -81,6 +115,8 @@ fn candidate_dirs() -> Vec<std::path::PathBuf> {
         .filter_map(std::env::var_os)
         .map(PathBuf::from)
         .collect();
+    #[cfg(target_os = "macos")]
+    bases.push(crate::config::system_temp_dir());
     bases.push(PathBuf::from("/tmp"));
 
     let mut dirs = Vec::new();

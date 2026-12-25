@@ -37,6 +37,11 @@ const T3_IDLE_POLL: Duration = Duration::from_secs(10);
 /// Minimum spacing between two attempts to mint a T3 token, so a server that refuses
 /// every token cannot make us spawn its CLI on every poll.
 const T3_MINT_COOLDOWN: Duration = Duration::from_secs(10 * 60);
+/// How many failed polls in a row mean T3 is gone. Its pid file can outlive it, and on
+/// Windows the pid is not even checked.
+const T3_GIVE_UP: u32 = 3;
+/// How often to see whether the daily update check is due.
+const UPDATE_TIMER: Duration = Duration::from_secs(60 * 60);
 /// How often a resident daemon that found another daemon in charge tries again.
 const RESIDENT_RETRY: Duration = Duration::from_secs(30);
 
@@ -251,8 +256,13 @@ pub async fn run(resident: bool) -> Result<()> {
 
     let mut registry = Registry::default();
     let mut ticker = tokio::time::interval(TICK);
-    let mut idle_since: Option<std::time::Instant> = Some(std::time::Instant::now());
+    let mut empty_since: Option<std::time::Instant> = None;
     let mut t3_running = false;
+    let mut update_timer =
+        tokio::time::interval_at(tokio::time::Instant::now() + UPDATE_TIMER, UPDATE_TIMER);
+    // One listener for the whole run: made anew on every pass it would miss a signal that
+    // arrives while a tick is being worked on.
+    let mut shutdown = std::pin::pin!(shutdown_signal());
 
     loop {
         tokio::select! {
@@ -307,9 +317,9 @@ pub async fn run(resident: bool) -> Result<()> {
                 // T3 can start a provider that has no hooks at any moment, and nothing
                 // else would bring a daemon back for it.
                 let keep_for_t3 = config.t3_code && (resident || t3_running);
-                if registry.is_empty() && !keep_for_t3 {
-                    let since = idle_since.get_or_insert_with(std::time::Instant::now);
-                    if since.elapsed() > SHUTDOWN_AFTER_IDLE {
+                if registry.is_empty() {
+                    let since = empty_since.get_or_insert_with(std::time::Instant::now);
+                    if !keep_for_t3 && since.elapsed() > SHUTDOWN_AFTER_IDLE {
                         tracing::info!("no sessions for {SHUTDOWN_AFTER_IDLE:?}, exiting");
                         clear_card(presence_tx, presence).await;
                         // On the way out is the safest possible moment to replace the
@@ -324,10 +334,23 @@ pub async fn run(resident: bool) -> Result<()> {
                         return Ok(());
                     }
                 } else {
-                    idle_since = None;
+                    empty_since = None;
                 }
             }
-            _ = shutdown_signal() => {
+            // A resident daemon runs for weeks, so checking at startup is not enough, and
+            // it never takes the exit above that installs an update.
+            _ = update_timer.tick(), if live.config.update_check => {
+                let quiet = empty_since.is_some_and(|since| since.elapsed() > SHUTDOWN_AFTER_IDLE);
+                if resident && live.config.auto_update && quiet {
+                    let install = tokio::task::spawn_blocking(crate::update::auto_install_if_available);
+                    if install.await.unwrap_or(false) {
+                        clear_card(presence_tx, presence).await;
+                        return tokio::task::spawn_blocking(crate::update::start_daemon).await?;
+                    }
+                }
+                tokio::task::spawn_blocking(crate::update::refresh_if_stale);
+            }
+            _ = &mut shutdown => {
                 tracing::info!("shutting down");
                 clear_card(presence_tx, presence).await;
                 return Ok(());
@@ -342,17 +365,11 @@ pub async fn run(resident: bool) -> Result<()> {
 /// while T3 is closed, and nothing at all while T3 support is off.
 async fn watch_t3(tx: mpsc::Sender<Incoming>, mut enabled: tokio::sync::watch::Receiver<bool>) {
     let mut last_mint: Option<std::time::Instant> = None;
-    let mut reported_empty = false;
+    let mut report = T3Report::default();
     loop {
         if !*enabled.borrow_and_update() {
-            if !reported_empty {
-                let _ = tx
-                    .send(Incoming::T3 {
-                        running: false,
-                        threads: Some(Vec::new()),
-                    })
-                    .await;
-                reported_empty = true;
+            if let Some(news) = report.gone() {
+                let _ = tx.send(news).await;
             }
             if enabled.changed().await.is_err() {
                 return;
@@ -365,14 +382,8 @@ async fn watch_t3(tx: mpsc::Sender<Incoming>, mut enabled: tokio::sync::watch::R
             .ok()
             .flatten();
         let Some(server) = server else {
-            if !reported_empty {
-                let _ = tx
-                    .send(Incoming::T3 {
-                        running: false,
-                        threads: Some(Vec::new()),
-                    })
-                    .await;
-                reported_empty = true;
+            if let Some(news) = report.gone() {
+                let _ = tx.send(news).await;
             }
             pause(&mut enabled, T3_IDLE_POLL).await;
             continue;
@@ -403,7 +414,6 @@ async fn watch_t3(tx: mpsc::Sender<Incoming>, mut enabled: tokio::sync::watch::R
                 Err(crate::t3::FetchError::Unauthorized) => {
                     tracing::info!("T3 refused the stored token, minting a new one");
                     crate::t3::discard_token();
-                    last_mint = None;
                     None
                 }
                 Err(crate::t3::FetchError::Other(e)) => {
@@ -413,18 +423,49 @@ async fn watch_t3(tx: mpsc::Sender<Incoming>, mut enabled: tokio::sync::watch::R
             },
             None => None,
         };
-        // A failed poll reports nothing rather than an empty list: one hiccup must not
-        // take a running thread off the card and put it back four seconds later.
-        if let Some(threads) = &threads {
-            reported_empty = threads.is_empty();
+        if let Some(news) = report.polled(threads) {
+            let _ = tx.send(news).await;
         }
-        let _ = tx
-            .send(Incoming::T3 {
-                running: true,
-                threads,
-            })
-            .await;
         pause(&mut enabled, T3_POLL).await;
+    }
+}
+
+/// Decides what a poll of T3 means for the event loop.
+#[derive(Default)]
+struct T3Report {
+    /// Whether the event loop already knows that T3 is not running.
+    told_gone: bool,
+    failures: u32,
+}
+
+impl T3Report {
+    fn gone(&mut self) -> Option<Incoming> {
+        self.failures = 0;
+        (!std::mem::replace(&mut self.told_gone, true)).then(|| Incoming::T3 {
+            running: false,
+            threads: Some(Vec::new()),
+        })
+    }
+
+    /// `None` is a failed poll. One or two of them change nothing, so a hiccup does not
+    /// take a running thread off the card and put it back four seconds later.
+    fn polled(&mut self, threads: Option<Vec<crate::t3::Thread>>) -> Option<Incoming> {
+        if threads.is_none() {
+            self.failures = self.failures.saturating_add(1);
+            if self.failures >= T3_GIVE_UP {
+                let failures = self.failures;
+                let news = self.gone();
+                self.failures = failures;
+                return news;
+            }
+        } else {
+            self.failures = 0;
+        }
+        self.told_gone = false;
+        Some(Incoming::T3 {
+            running: true,
+            threads,
+        })
     }
 }
 
@@ -566,7 +607,40 @@ struct SingleInstance {
 }
 
 impl SingleInstance {
+    /// Tries for a moment before giving up: `running_pid` takes the lock for an instant to
+    /// see whether anybody holds it, and that must not turn a starting daemon away.
     fn acquire() -> Result<Self> {
+        for _ in 0..4 {
+            if let Ok(lock) = Self::try_acquire() {
+                return Ok(lock);
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        Self::try_acquire()
+    }
+
+    /// Whether some process holds the lock right now.
+    fn is_held() -> bool {
+        let path = config::config_dir().join("daemon.pid");
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            const LOCK_SH: i32 = 1;
+            const LOCK_NB: i32 = 4;
+            std::fs::File::open(path)
+                .is_ok_and(|file| unsafe { flock(file.as_raw_fd(), LOCK_SH | LOCK_NB) } != 0)
+        }
+        #[cfg(windows)]
+        {
+            const ERROR_SHARING_VIOLATION: i32 = 32;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .is_err_and(|e| e.raw_os_error() == Some(ERROR_SHARING_VIOLATION))
+        }
+    }
+
+    fn try_acquire() -> Result<Self> {
         use std::io::Write;
 
         let path = config::config_dir().join("daemon.pid");
@@ -635,6 +709,13 @@ pub fn spawn_detached_with(exe: &std::path::Path, resident: bool) -> Result<()> 
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
 
+    // Not in the project the hook ran in: Windows refuses to delete or rename a directory
+    // that some process works in.
+    let home = config::config_dir();
+    if home.is_absolute() && home.is_dir() {
+        cmd.current_dir(home);
+    }
+
     #[cfg(unix)]
     {
         // New session, so closing the terminal does not SIGHUP the daemon.
@@ -651,9 +732,10 @@ pub fn spawn_detached_with(exe: &std::path::Path, resident: bool) -> Result<()> 
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        // Not together with DETACHED_PROCESS, which cancels it: the daemon would have no
+        // console at all, and every console program it runs would open one of its own.
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
+        cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
     cmd.spawn()
@@ -693,7 +775,13 @@ pub async fn health() -> Health {
     }
 }
 
+/// The daemon's pid. Only believed while the lock is held: a daemon that was killed leaves
+/// its pid behind, the system hands the number to something else, and `stop` would then
+/// terminate that.
 pub fn running_pid() -> Option<u32> {
+    if !SingleInstance::is_held() {
+        return None;
+    }
     let contents = std::fs::read_to_string(config::config_dir().join("daemon.pid")).ok()?;
     let pid = contents.trim().parse::<u32>().ok()?;
     process_alive(pid).then_some(pid)
@@ -740,6 +828,31 @@ fn process_alive(pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn told(news: Option<Incoming>) -> Option<(bool, Option<usize>)> {
+        news.map(|news| match news {
+            Incoming::T3 { running, threads } => (running, threads.map(|t| t.len())),
+            _ => panic!("not a T3 report"),
+        })
+    }
+
+    #[test]
+    fn t3_quitting_is_reported_even_with_no_thread_running() {
+        let mut report = T3Report::default();
+        assert_eq!(told(report.polled(Some(Vec::new()))), Some((true, Some(0))));
+        assert_eq!(told(report.gone()), Some((false, Some(0))));
+        assert_eq!(told(report.gone()), None, "once is enough");
+    }
+
+    #[test]
+    fn a_dead_t3_server_is_given_up_on_and_found_again() {
+        let mut report = T3Report::default();
+        assert_eq!(told(report.polled(None)), Some((true, None)));
+        assert_eq!(told(report.polled(None)), Some((true, None)));
+        assert_eq!(told(report.polled(None)), Some((false, Some(0))));
+        assert_eq!(told(report.polled(None)), None);
+        assert_eq!(told(report.polled(Some(Vec::new()))), Some((true, Some(0))));
+    }
 
     #[tokio::test]
     async fn shutdown_is_bounded_even_with_a_full_presence_queue() {

@@ -528,7 +528,9 @@ pub fn stop_daemon() -> Option<u32> {
     #[cfg(windows)]
     {
         let _ = std::process::Command::new("taskkill")
-            .args(["/PID", &pid.to_string()])
+            // Without /F it only asks windows to close, and the daemon has none. Discord
+            // takes the card down when the pipe breaks.
+            .args(["/F", "/PID", &pid.to_string()])
             .output();
     }
     Some(pid)
