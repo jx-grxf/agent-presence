@@ -9,7 +9,7 @@ Show what your coding agent is doing — live on your Discord profile.
 [![CI](https://github.com/jx-grxf/agent-presence/actions/workflows/ci.yml/badge.svg)](https://github.com/jx-grxf/agent-presence/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/jx-grxf/agent-presence?color=blue)](https://github.com/jx-grxf/agent-presence/releases)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org)
+[![Rust](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey.svg)](#installation)
 
 </div>

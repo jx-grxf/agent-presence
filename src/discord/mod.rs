@@ -104,6 +104,8 @@ pub struct DiscordClient {
     conn: Option<Transport>,
     /// Last activity we successfully sent, so repeated ticks are no-ops.
     last_sent: Option<Option<Activity>>,
+    /// Discord wants a nonce per command. It only has to be unique on this connection.
+    nonce: u64,
 }
 
 impl DiscordClient {
@@ -112,6 +114,7 @@ impl DiscordClient {
             client_id: client_id.into(),
             conn: None,
             last_sent: None,
+            nonce: 0,
         }
     }
 
@@ -169,9 +172,10 @@ impl DiscordClient {
         }
         self.connect().await?;
 
+        self.nonce += 1;
         let payload = serde_json::json!({
             "cmd": "SET_ACTIVITY",
-            "nonce": uuid::Uuid::new_v4().to_string(),
+            "nonce": self.nonce.to_string(),
             "args": { "pid": std::process::id(), "activity": activity },
         });
 
