@@ -31,8 +31,26 @@ impl Sandbox {
     }
 
     fn spawn_daemon(&self) -> Child {
-        Command::new(env!("CARGO_BIN_EXE_agent-presence"))
-            .arg("daemon")
+        let mut daemon = Command::new(env!("CARGO_BIN_EXE_agent-presence"));
+        daemon.arg("daemon");
+        self.spawn(daemon)
+    }
+
+    /// A daemon that may hold only `limit` descriptors, which is how it runs out of them
+    /// without the test having to open hundreds.
+    #[cfg(unix)]
+    fn spawn_daemon_with_descriptors(&self, limit: u32) -> Child {
+        let mut daemon = Command::new("sh");
+        daemon.args([
+            "-c",
+            &format!("ulimit -n {limit}; exec \"$0\" daemon"),
+            env!("CARGO_BIN_EXE_agent-presence"),
+        ]);
+        self.spawn(daemon)
+    }
+
+    fn spawn(&self, mut daemon: Command) -> Child {
+        daemon
             .env("AGENT_PRESENCE_HOME", &self.0)
             // Never reach the T3 Code of whoever runs the tests.
             .env("T3CODE_HOME", std::path::Path::new(&self.0).join("t3"))
@@ -44,6 +62,36 @@ impl Sandbox {
             .stderr(Stdio::inherit())
             .spawn()
             .expect("spawn daemon")
+    }
+
+    #[cfg(unix)]
+    fn socket(&self) -> PathBuf {
+        self.0.join("control.sock")
+    }
+
+    /// Run a command against this sandbox and return what it printed.
+    #[cfg(unix)]
+    fn run(&self, args: &[&str]) -> String {
+        let output = Command::new(env!("CARGO_BIN_EXE_agent-presence"))
+            .args(args)
+            .env("AGENT_PRESENCE_HOME", &self.0)
+            .env("T3CODE_HOME", self.0.join("t3"))
+            .output()
+            .expect("run command");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    /// Poll `sessions` until the daemon answers it, or give up.
+    #[cfg(unix)]
+    fn answers(&self) -> bool {
+        let deadline = Instant::now() + SETTLE;
+        while Instant::now() < deadline {
+            if self.run(&["sessions"]).contains("no live sessions") {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        false
     }
 }
 
@@ -232,6 +280,65 @@ fn a_live_lock_cannot_be_deleted_or_overwritten() {
     reap(std::slice::from_mut(&mut holder));
     assert!(write.is_err(), "a live PID file must reject writers");
     assert!(delete.is_err(), "a live PID file must reject deletion");
+}
+
+/// A daemon that ran out of descriptors once used to stop listening for good. It kept the
+/// lock, so no hook could start a replacement, and the card stayed dark until a reboot.
+#[cfg(unix)]
+#[test]
+fn running_out_of_descriptors_does_not_silence_the_daemon() {
+    let sandbox = Sandbox::new("fds");
+    let mut daemon = sandbox.spawn_daemon_with_descriptors(24);
+    wait_until_locked(&sandbox, &mut daemon);
+    let answered_before = sandbox.answers();
+
+    let held: Vec<_> = (0..40)
+        .filter_map(|_| std::os::unix::net::UnixStream::connect(sandbox.socket()).ok())
+        .collect();
+    std::thread::sleep(Duration::from_millis(500));
+    let log = std::fs::read_to_string(sandbox.0.join("agent-presence.log")).unwrap_or_default();
+    drop(held);
+
+    let answered_after = sandbox.answers();
+    reap(std::slice::from_mut(&mut daemon));
+
+    assert!(answered_before, "the daemon must answer to begin with");
+    assert!(
+        log.contains("accept failed"),
+        "the test never exhausted the descriptors: {log}"
+    );
+    assert!(answered_after, "the daemon must listen again once it can");
+}
+
+/// The socket lives in the temp directory, which the system cleans up on its own.
+#[cfg(unix)]
+#[test]
+fn a_deleted_control_socket_comes_back() {
+    let sandbox = Sandbox::new("unlinked");
+    let mut daemon = sandbox.spawn_daemon();
+    wait_until_locked(&sandbox, &mut daemon);
+    let answered_before = sandbox.answers();
+
+    std::fs::remove_file(sandbox.socket()).expect("delete the socket");
+    let answered_after = sandbox.answers();
+    reap(std::slice::from_mut(&mut daemon));
+
+    assert!(answered_before, "the daemon must answer to begin with");
+    assert!(answered_after, "the daemon must put its socket back");
+}
+
+/// `status` used to look only at the pid, and called a deaf daemon healthy.
+#[cfg(unix)]
+#[test]
+fn a_daemon_that_does_not_answer_is_reported_as_such() {
+    let sandbox = Sandbox::new("deaf");
+    // Alive, but not listening: this test process stands in for the daemon.
+    std::fs::write(sandbox.0.join("daemon.pid"), std::process::id().to_string()).unwrap();
+
+    for command in ["status", "sessions"] {
+        let output = sandbox.run(&[command]);
+        assert!(output.contains("not answering"), "{command}: {output}");
+    }
 }
 
 /// Exercise the public commands against a real daemon, including both agent parsers.

@@ -40,6 +40,12 @@ const T3_MINT_COOLDOWN: Duration = Duration::from_secs(10 * 60);
 /// How often a resident daemon that found another daemon in charge tries again.
 const RESIDENT_RETRY: Duration = Duration::from_secs(30);
 
+/// Pause after a failed accept. The usual cause is running out of descriptors, which
+/// passes, and retrying in a tight loop would only add to the load.
+const ACCEPT_RETRY: Duration = Duration::from_millis(500);
+/// How often to check that the control socket is still where the hooks look for it.
+const SOCKET_CHECK: Duration = Duration::from_secs(5);
+
 /// What reaches the event loop from a control connection or the T3 watcher.
 enum Incoming {
     Event(HookEvent),
@@ -98,6 +104,54 @@ where
         }
     }
     Ok(())
+}
+
+/// Accept control connections for as long as the daemon lives.
+///
+/// This must never give up. The process would stay alive and keep the single-instance
+/// lock, so no hook could start a replacement and the card would stay dark.
+async fn listen(
+    mut listener: ipc::Listener,
+    socket: std::path::PathBuf,
+    tx: mpsc::Sender<Incoming>,
+) {
+    let mut check = tokio::time::interval(SOCKET_CHECK);
+    let mut failing = false;
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok(stream) => {
+                    failing = false;
+                    let tx = tx.clone();
+                    // One connection may carry several lines; a slow client must not
+                    // hold up the next hook, so each is handled independently.
+                    tokio::spawn(async move {
+                        if let Err(e) = serve(stream, tx).await {
+                            tracing::debug!("control connection ended: {e:#}");
+                        }
+                    });
+                }
+                Err(e) => {
+                    if !failing {
+                        tracing::error!("control socket accept failed, retrying: {e:#}");
+                        failing = true;
+                    }
+                    tokio::time::sleep(ACCEPT_RETRY).await;
+                }
+            },
+            _ = check.tick() => {
+                if !listener.is_reachable() {
+                    match ipc::Listener::bind(&socket).await {
+                        Ok(rebound) => {
+                            tracing::warn!("control socket was gone, bound it again");
+                            listener = rebound;
+                        }
+                        Err(e) => tracing::error!("could not bind the control socket again: {e:#}"),
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// The config as the daemon sees it: reloaded when the file changes, with the privacy
@@ -166,28 +220,8 @@ pub async fn run(resident: bool) -> Result<()> {
     let (t3_enabled, t3_enabled_rx) = tokio::sync::watch::channel(live.config.t3_code);
     tokio::spawn(watch_t3(tx.clone(), t3_enabled_rx));
 
-    #[allow(unused_mut)]
-    let mut listener = ipc::Listener::bind(&socket).await?;
-    tokio::spawn(async move {
-        loop {
-            match listener.accept().await {
-                Ok(stream) => {
-                    let tx = tx.clone();
-                    // One connection may carry several lines; a slow client must not
-                    // hold up the next hook, so each is handled independently.
-                    tokio::spawn(async move {
-                        if let Err(e) = serve(stream, tx).await {
-                            tracing::debug!("control connection ended: {e:#}");
-                        }
-                    });
-                }
-                Err(e) => {
-                    tracing::error!("control socket accept failed: {e:#}");
-                    return;
-                }
-            }
-        }
-    });
+    let listener = ipc::Listener::bind(&socket).await?;
+    tokio::spawn(listen(listener, socket.clone(), tx));
 
     tracing::info!("daemon listening on {}", socket.display());
 
@@ -480,16 +514,13 @@ async fn clear_card(tx: mpsc::Sender<PresenceUpdate>, mut task: tokio::task::Joi
     }
 }
 
-/// Resolve the focused terminal off the event loop. The query shells out to
-/// `osascript`, which can hang on a wedged app, so it is capped well below the tick.
+/// Resolve the focused terminal. The query shells out to `osascript`, which can hang on a
+/// wedged app, so it is capped well below the tick. Running into the cap drops the query,
+/// and that kills its process: left alone, one piled up per tick, each holding two pipes,
+/// until the daemon was out of descriptors.
 async fn resolve_focus() -> Option<focus::FocusHint> {
-    let query = tokio::task::spawn_blocking(focus::focused_target);
-    match tokio::time::timeout(FOCUS_TIMEOUT, query).await {
-        Ok(Ok(hint)) => hint,
-        Ok(Err(e)) => {
-            tracing::debug!("focus query panicked: {e}");
-            None
-        }
+    match tokio::time::timeout(FOCUS_TIMEOUT, focus::focused_target()).await {
+        Ok(hint) => hint,
         Err(_) => {
             tracing::debug!("focus query timed out, keeping last-active session");
             None
@@ -636,6 +667,23 @@ impl Drop for SingleInstance {
         if let Err(error) = self.locked.set_len(0) {
             tracing::warn!("could not clear daemon PID: {error}");
         }
+    }
+}
+
+/// Whether there is a daemon, and whether it does its job.
+pub enum Health {
+    Stopped,
+    Answering(u32, ipc::SessionsReply),
+    /// The process is alive and holds the lock, but does not react to queries. Hooks
+    /// cannot reach it either, so the card shows nothing or something stale.
+    Silent(u32),
+}
+
+pub async fn health() -> Health {
+    match (running_pid(), ipc::sessions_or_none().await) {
+        (None, _) => Health::Stopped,
+        (Some(pid), Some(reply)) => Health::Answering(pid, reply),
+        (Some(pid), None) => Health::Silent(pid),
     }
 }
 

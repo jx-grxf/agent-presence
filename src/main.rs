@@ -201,12 +201,19 @@ fn set_enabled(enabled: bool) -> Result<()> {
 
 async fn sessions() {
     ui::heading("Sessions");
-    let Some(reply) = ipc::sessions_or_none().await else {
-        ui::field(
-            "state",
-            &ui::dim("no daemon running — nothing is being tracked"),
-        );
-        return;
+    let reply = match daemon::health().await {
+        daemon::Health::Answering(_, reply) => reply,
+        daemon::Health::Silent(pid) => {
+            warn_silent(pid);
+            return;
+        }
+        daemon::Health::Stopped => {
+            ui::field(
+                "state",
+                &ui::dim("no daemon running — nothing is being tracked"),
+            );
+            return;
+        }
     };
     if reply.sessions.is_empty() {
         ui::field("state", &ui::dim("daemon running, no live sessions"));
@@ -285,6 +292,12 @@ fn describe_t3(config: &config::Config) -> String {
     parts.join(" · ")
 }
 
+fn warn_silent(pid: u32) {
+    ui::warn(&format!(
+        "pid {pid} is running but not answering — run `agent-presence stop`, the next tool call starts a new one"
+    ));
+}
+
 /// One line summarising what the daemon is tracking, for `status` and `doctor`.
 fn describe_sessions(reply: &ipc::SessionsReply) -> String {
     let Some(on_card) = reply.sessions.iter().find(|s| s.on_card) else {
@@ -322,15 +335,16 @@ async fn status() -> Result<()> {
     let config = config::Config::load();
 
     ui::heading("Daemon");
-    match daemon::running_pid() {
-        Some(pid) => ui::ok(&format!("running {}", ui::dim(&format!("pid {pid}")))),
-        None => ui::field(
+    match daemon::health().await {
+        daemon::Health::Answering(pid, reply) => {
+            ui::ok(&format!("running {}", ui::dim(&format!("pid {pid}"))));
+            ui::field("sessions", &describe_sessions(&reply));
+        }
+        daemon::Health::Silent(pid) => warn_silent(pid),
+        daemon::Health::Stopped => ui::field(
             "state",
             &ui::dim("not running — starts with your next session"),
         ),
-    }
-    if let Some(reply) = ipc::sessions_or_none().await {
-        ui::field("sessions", &describe_sessions(&reply));
     }
     report_update(&config);
 
@@ -451,14 +465,17 @@ async fn doctor() -> Result<()> {
     }
 
     ui::heading("Daemon");
-    match daemon::running_pid() {
-        Some(pid) => ui::ok(&format!("running {}", ui::dim(&format!("pid {pid}")))),
-        None => ui::warn("not running — it starts itself with your next tool call"),
-    }
-    if let Some(reply) = ipc::sessions_or_none().await {
-        ui::field("sessions", &describe_sessions(&reply));
-        if !reply.card_enabled {
-            ui::warn("the card is switched off — `agent-presence on` to show it again");
+    match daemon::health().await {
+        daemon::Health::Answering(pid, reply) => {
+            ui::ok(&format!("running {}", ui::dim(&format!("pid {pid}"))));
+            ui::field("sessions", &describe_sessions(&reply));
+            if !reply.card_enabled {
+                ui::warn("the card is switched off — `agent-presence on` to show it again");
+            }
+        }
+        daemon::Health::Silent(pid) => warn_silent(pid),
+        daemon::Health::Stopped => {
+            ui::warn("not running — it starts itself with your next tool call")
         }
     }
     ui::field("version", update::current());

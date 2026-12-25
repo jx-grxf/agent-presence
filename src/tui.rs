@@ -592,6 +592,12 @@ fn header(app: &App) -> Paragraph<'static> {
 
     let mut status: Vec<Span> = Vec::new();
     match app.status.daemon {
+        Some(pid) if app.status.sessions.is_none() => {
+            status.push(Span::styled(
+                format!("● daemon {pid} not answering"),
+                Style::new().fg(Color::Yellow),
+            ));
+        }
         Some(pid) => {
             status.push(Span::styled("● ", Style::new().fg(Color::Green)));
             status.push(Span::styled(

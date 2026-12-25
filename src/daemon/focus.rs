@@ -50,13 +50,17 @@ pub fn normalize_cwd(raw: &str) -> String {
 #[cfg(target_os = "macos")]
 const T3_BUNDLE_PREFIX: &str = "com.t3tools.t3code";
 
-/// Ask the frontmost terminal what it is showing. Blocking — call from a blocking task.
+/// Ask the frontmost terminal what it is showing. Dropping the future kills whatever
+/// process it is waiting for.
 #[cfg(target_os = "macos")]
-pub fn focused_target() -> Option<FocusHint> {
+pub async fn focused_target() -> Option<FocusHint> {
     // `lsappinfo` reads the frontmost app from Launch Services without an Automation
     // grant, which is what T3 would otherwise cost: an Electron app answers AppleScript
     // only after a second permission prompt.
-    if frontmost_bundle_id().is_some_and(|id| id.starts_with(T3_BUNDLE_PREFIX)) {
+    if frontmost_bundle_id()
+        .await
+        .is_some_and(|id| id.starts_with(T3_BUNDLE_PREFIX))
+    {
         return Some(FocusHint::T3);
     }
 
@@ -94,37 +98,39 @@ end if
 return ""
 "#;
 
-    let out = std::process::Command::new("osascript")
-        .args(["-e", SCRIPT])
+    FocusHint::parse(&capture("osascript", &["-e", SCRIPT]).await?)
+}
+
+/// Run a command and return what it printed, or `None` if it failed.
+#[cfg(target_os = "macos")]
+async fn capture(program: &str, args: &[&str]) -> Option<String> {
+    let out = tokio::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
         .output()
+        .await
         .ok()?;
     if !out.status.success() {
         // Denied Automation permission lands here. Degrading to last-active is the
         // right answer, so this stays at debug level rather than nagging every tick.
         tracing::debug!(
-            "focus query failed: {}",
+            "{program} failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         );
         return None;
     }
-    FocusHint::parse(&String::from_utf8_lossy(&out.stdout))
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 #[cfg(target_os = "macos")]
-fn frontmost_bundle_id() -> Option<String> {
-    let front = std::process::Command::new("lsappinfo")
-        .arg("front")
-        .output()
-        .ok()?;
-    let asn = String::from_utf8_lossy(&front.stdout).trim().to_string();
+async fn frontmost_bundle_id() -> Option<String> {
+    let front = capture("lsappinfo", &["front"]).await?;
+    let asn = front.trim();
     if asn.is_empty() {
         return None;
     }
-    let info = std::process::Command::new("lsappinfo")
-        .args(["info", "-only", "bundleid", &asn])
-        .output()
-        .ok()?;
-    parse_bundle_id(&String::from_utf8_lossy(&info.stdout))
+    parse_bundle_id(&capture("lsappinfo", &["info", "-only", "bundleid", asn]).await?)
 }
 
 /// `"CFBundleIdentifier"="com.t3tools.t3code"` or `bundleID="..."`, depending on the
@@ -139,7 +145,7 @@ fn parse_bundle_id(output: &str) -> Option<String> {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn focused_target() -> Option<FocusHint> {
+pub async fn focused_target() -> Option<FocusHint> {
     None
 }
 
@@ -171,6 +177,34 @@ mod tests {
             Some("com.mitchellh.ghostty".into())
         );
         assert_eq!(parse_bundle_id("    bundleID=[ NULL ]\n"), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_query_that_times_out_leaves_no_process_behind() {
+        use std::time::{Duration, Instant};
+
+        let pid_file = std::env::temp_dir().join(format!("ap-focus-{}", std::process::id()));
+        let script = format!("echo $$ > '{}'; exec sleep 60", pid_file.display());
+        let args = ["-c", script.as_str()];
+        let query = capture("sh", &args);
+        assert!(tokio::time::timeout(Duration::from_secs(2), query)
+            .await
+            .is_err());
+
+        let pid = std::fs::read_to_string(&pid_file).expect("the query started");
+        let _ = std::fs::remove_file(&pid_file);
+        let alive = || {
+            std::process::Command::new("ps")
+                .args(["-p", pid.trim()])
+                .output()
+                .is_ok_and(|out| out.status.success())
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while alive() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!alive(), "the timed-out query is still running");
     }
 
     #[test]
