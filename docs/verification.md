@@ -21,7 +21,7 @@ manual and belong on the release checklist.
 ## Windows
 
 Everything above, plus the parts that differ from Unix. Both IPC endpoints are named
-pipes here rather than sockets, and the daemon is spawned with `DETACHED_PROCESS`.
+pipes here rather than sockets, and the daemon is spawned with `CREATE_NO_WINDOW`.
 
 1. `scoop install jx-grxf/agent-presence`, then `agent-presence install`.
 2. `agent-presence doctor` → confirms `\\.\pipe\discord-ipc-N` was reachable.

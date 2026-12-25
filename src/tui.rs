@@ -181,7 +181,7 @@ pub async fn run() -> Result<()> {
         );
     }
 
-    let config = Config::load();
+    let config = Config::try_load()?;
     // Probed before the screen is taken over: an async call inside a draw callback is not
     // possible, and neither answer changes often enough to matter.
     let discord = crate::probe_discord().await;
@@ -592,6 +592,12 @@ fn header(app: &App) -> Paragraph<'static> {
 
     let mut status: Vec<Span> = Vec::new();
     match app.status.daemon {
+        Some(pid) if app.status.sessions.is_none() => {
+            status.push(Span::styled(
+                format!("● daemon {pid} not answering"),
+                Style::new().fg(Color::Yellow),
+            ));
+        }
         Some(pid) => {
             status.push(Span::styled("● ", Style::new().fg(Color::Green)));
             status.push(Span::styled(

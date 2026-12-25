@@ -257,16 +257,17 @@ pub fn refresh_if_stale() {
 /// has already deleted. It delegates to the package manager exactly as `update` does —
 /// nothing self-overwrites — and a standalone install has no manager, so it is skipped
 /// with a log line rather than guessed at.
-pub fn auto_install_if_available() {
+/// Returns whether a new build is in place.
+pub fn auto_install_if_available() -> bool {
     let Some(latest) = available() else {
-        return;
+        return false;
     };
     let install = Install::detect();
     let Some(steps) = install.upgrade_steps() else {
         tracing::info!(
             "v{latest} is available, but nothing owns this binary — run `agent-presence update`"
         );
-        return;
+        return false;
     };
 
     tracing::info!("auto-updating to v{latest} via {}", install.label());
@@ -279,15 +280,16 @@ pub fn auto_install_if_available() {
                     "auto-update stopped: `{shown}` failed: {}",
                     String::from_utf8_lossy(&out.stderr).trim()
                 );
-                return;
+                return false;
             }
             Err(e) => {
                 tracing::warn!("auto-update stopped: could not run `{shown}`: {e}");
-                return;
+                return false;
             }
         }
     }
-    tracing::info!("auto-update done; exiting so the next event starts the new binary");
+    tracing::info!("auto-update done, exiting to make way for the new build");
+    true
 }
 
 fn write_cache(latest: &str) -> Result<()> {
@@ -395,14 +397,41 @@ fn restart_daemon() {
         return;
     }
 
-    let exe = daemon_binary();
-    match crate::daemon::spawn_detached(&exe) {
+    match start_updated_daemon() {
         Ok(()) => ui::ok("restarted the daemon on the new binary"),
         // Not fatal: the next hook event starts one anyway, now that any event can.
         Err(e) => ui::warn(&format!(
             "could not restart the daemon ({e:#}) — the next tool call will"
         )),
     }
+}
+
+/// `agent-presence restart`: replace the daemon, or start one if there is none.
+pub fn restart() -> Result<()> {
+    if let Some(pid) = crate::stop_daemon() {
+        if !crate::daemon::await_exit(pid, SHUTDOWN_GRACE) {
+            // Whoever asks for a restart may well have a daemon that no longer reacts.
+            crate::kill_daemon(pid);
+            anyhow::ensure!(
+                crate::daemon::await_exit(pid, SHUTDOWN_GRACE),
+                "daemon {pid} does not exit"
+            );
+        }
+    }
+    start_daemon(Path::new(&crate::install::stable_exe_path()?))
+}
+
+/// Start the installed build, as the resident daemon if the user has one. Starting a plain
+/// one in its place left T3 agents without hooks off the card until the next login.
+pub fn start_updated_daemon() -> Result<()> {
+    start_daemon(&daemon_binary())
+}
+
+fn start_daemon(exe: &Path) -> Result<()> {
+    if crate::autostart::restart(exe) {
+        return Ok(());
+    }
+    crate::daemon::spawn_detached(exe)
 }
 
 /// Which binary to launch the new daemon from.

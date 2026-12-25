@@ -3,6 +3,7 @@ mod config;
 mod daemon;
 mod discord;
 mod event;
+mod git;
 mod hook;
 mod install;
 mod ipc;
@@ -25,7 +26,7 @@ pub const DEFAULT_CLIENT_ID: &str = "1528707412352172162";
 #[command(
     name = "agent-presence",
     version,
-    about = "Discord Rich Presence for Claude Code and Codex"
+    about = "Discord Rich Presence for Claude Code, Codex and T3 Code"
 )]
 struct Cli {
     /// Bare `agent-presence` runs setup. Homebrew's sandbox forbids a formula from
@@ -70,6 +71,8 @@ enum Command {
     Doctor,
     /// Stop a running daemon.
     Stop,
+    /// Replace the running daemon, or start one.
+    Restart,
     /// Upgrade to the newest release through whatever installed this binary.
     Update {
         /// Report what is available and exit, without installing anything.
@@ -89,9 +92,19 @@ enum Command {
     },
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let Some(command) = Cli::parse().command else {
+fn main() -> Result<()> {
+    let command = Cli::parse().command;
+    // One thread is plenty for the hook and the daemon, and starting one per core was half
+    // of what a hook cost. The settings menu blocks its thread while it waits for a key.
+    let mut runtime = match command {
+        Some(Command::Config) => tokio::runtime::Builder::new_multi_thread(),
+        _ => tokio::runtime::Builder::new_current_thread(),
+    };
+    runtime.enable_all().build()?.block_on(run(command))
+}
+
+async fn run(command: Option<Command>) -> Result<()> {
+    let Some(command) = command else {
         // Piped stdin means a hook runner started us and dropped the arguments. Printing
         // the wizard there puts text where JSON is expected, and Cursor blocks the tool.
         if !std::io::stdin().is_terminal() {
@@ -119,6 +132,7 @@ async fn main() -> Result<()> {
         Command::Off => set_enabled(false)?,
         Command::Doctor => doctor().await?,
         Command::Stop => stop(),
+        Command::Restart => restart().await?,
         Command::Update { check } => update::run(check)?,
         Command::DebugActivity {
             details,
@@ -175,7 +189,7 @@ pub async fn probe_discord() -> Option<String> {
 ///
 /// Takes effect on the daemon's next tick, because it reloads the file it just wrote.
 fn set_enabled(enabled: bool) -> Result<()> {
-    let mut config = config::Config::load();
+    let mut config = config::Config::try_load()?;
     let already = config.enabled == enabled;
     config.enabled = enabled;
     config.save()?;
@@ -201,12 +215,19 @@ fn set_enabled(enabled: bool) -> Result<()> {
 
 async fn sessions() {
     ui::heading("Sessions");
-    let Some(reply) = ipc::sessions_or_none().await else {
-        ui::field(
-            "state",
-            &ui::dim("no daemon running — nothing is being tracked"),
-        );
-        return;
+    let reply = match daemon::health().await {
+        daemon::Health::Answering(_, reply) => reply,
+        daemon::Health::Silent(pid) => {
+            warn_silent(pid);
+            return;
+        }
+        daemon::Health::Stopped => {
+            ui::field(
+                "state",
+                &ui::dim("no daemon running — nothing is being tracked"),
+            );
+            return;
+        }
     };
     if reply.sessions.is_empty() {
         ui::field("state", &ui::dim("daemon running, no live sessions"));
@@ -285,6 +306,12 @@ fn describe_t3(config: &config::Config) -> String {
     parts.join(" · ")
 }
 
+fn warn_silent(pid: u32) {
+    ui::warn(&format!(
+        "pid {pid} is running but not answering — run `agent-presence restart`"
+    ));
+}
+
 /// One line summarising what the daemon is tracking, for `status` and `doctor`.
 fn describe_sessions(reply: &ipc::SessionsReply) -> String {
     let Some(on_card) = reply.sessions.iter().find(|s| s.on_card) else {
@@ -322,15 +349,16 @@ async fn status() -> Result<()> {
     let config = config::Config::load();
 
     ui::heading("Daemon");
-    match daemon::running_pid() {
-        Some(pid) => ui::ok(&format!("running {}", ui::dim(&format!("pid {pid}")))),
-        None => ui::field(
+    match daemon::health().await {
+        daemon::Health::Answering(pid, reply) => {
+            ui::ok(&format!("running {}", ui::dim(&format!("pid {pid}"))));
+            ui::field("sessions", &describe_sessions(&reply));
+        }
+        daemon::Health::Silent(pid) => warn_silent(pid),
+        daemon::Health::Stopped => ui::field(
             "state",
             &ui::dim("not running — starts with your next session"),
         ),
-    }
-    if let Some(reply) = ipc::sessions_or_none().await {
-        ui::field("sessions", &describe_sessions(&reply));
     }
     report_update(&config);
 
@@ -451,14 +479,17 @@ async fn doctor() -> Result<()> {
     }
 
     ui::heading("Daemon");
-    match daemon::running_pid() {
-        Some(pid) => ui::ok(&format!("running {}", ui::dim(&format!("pid {pid}")))),
-        None => ui::warn("not running — it starts itself with your next tool call"),
-    }
-    if let Some(reply) = ipc::sessions_or_none().await {
-        ui::field("sessions", &describe_sessions(&reply));
-        if !reply.card_enabled {
-            ui::warn("the card is switched off — `agent-presence on` to show it again");
+    match daemon::health().await {
+        daemon::Health::Answering(pid, reply) => {
+            ui::ok(&format!("running {}", ui::dim(&format!("pid {pid}"))));
+            ui::field("sessions", &describe_sessions(&reply));
+            if !reply.card_enabled {
+                ui::warn("the card is switched off — `agent-presence on` to show it again");
+            }
+        }
+        daemon::Health::Silent(pid) => warn_silent(pid),
+        daemon::Health::Stopped => {
+            ui::warn("not running — it starts itself with your next tool call")
         }
     }
     ui::field("version", update::current());
@@ -510,10 +541,39 @@ pub fn stop_daemon() -> Option<u32> {
     #[cfg(windows)]
     {
         let _ = std::process::Command::new("taskkill")
-            .args(["/PID", &pid.to_string()])
+            // Without /F it only asks windows to close, and the daemon has none. Discord
+            // takes the card down when the pipe breaks.
+            .args(["/F", "/PID", &pid.to_string()])
             .output();
     }
     Some(pid)
+}
+
+/// End a daemon that ignored `stop_daemon`.
+pub fn kill_daemon(pid: u32) {
+    #[cfg(unix)]
+    unsafe {
+        terminate(pid as i32, 9);
+    }
+    // `stop_daemon` already uses force there.
+    #[cfg(windows)]
+    let _ = pid;
+}
+
+async fn restart() -> Result<()> {
+    update::restart()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if let daemon::Health::Answering(pid, _) = daemon::health().await {
+            println!("daemon running (pid {pid}), the card returns with the next tool call");
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    anyhow::bail!(
+        "the new daemon does not answer, see {}",
+        config::log_path().display()
+    )
 }
 
 #[cfg(unix)]

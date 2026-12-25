@@ -41,7 +41,7 @@ pub struct Config {
     /// Master switch, so presence can be turned off without uninstalling hooks.
     pub enabled: bool,
     /// With several sessions live, show the one in the terminal window you are looking
-    /// at. Turn off to always show the most recently active session instead.
+    /// at. Turn off to keep the current session until another is 10 s fresher.
     pub follow_focus: bool,
     /// Let the daemon ask GitHub once a day whether a newer release exists, so `status`
     /// and `doctor` can say so. Nothing is installed unless `auto_update` says so.
@@ -95,7 +95,9 @@ impl Config {
         }
     }
 
-    fn try_load() -> Result<Self> {
+    /// As `load`, but an unreadable file is an error. For everything that saves the config
+    /// again: saving the defaults would wipe the user's `hidden_paths` over a typo.
+    pub fn try_load() -> Result<Self> {
         let path = config_path();
         if !path.exists() {
             return Ok(Self::default());
@@ -136,11 +138,17 @@ impl Config {
     pub fn hidden_matcher(&self) -> GlobSet {
         let mut builder = GlobSetBuilder::new();
         for pattern in &self.hidden_paths {
-            match compile_glob(pattern) {
-                Ok(g) => {
-                    builder.add(g);
+            // `~/work/` and `~/work/**` both mean the directory itself as well.
+            let directory = pattern.trim_end_matches("/**").trim_end_matches('/');
+            for pattern in [pattern.as_str(), directory] {
+                match compile_glob(pattern) {
+                    Ok(g) => {
+                        builder.add(g);
+                    }
+                    Err(e) => {
+                        tracing::warn!("ignoring invalid hidden_paths glob {pattern:?}: {e:#}")
+                    }
                 }
-                Err(e) => tracing::warn!("ignoring invalid hidden_paths glob {pattern:?}: {e:#}"),
             }
         }
         builder.build().unwrap_or_else(|_| GlobSet::empty())
@@ -275,11 +283,32 @@ pub fn control_socket_path() -> PathBuf {
     }
 }
 
-#[cfg(unix)]
-fn system_temp_dir() -> PathBuf {
-    std::env::var_os("TMPDIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
+/// The temp directory of this user, whatever `TMPDIR` says.
+///
+/// `nix develop` and some task runners set their own `TMPDIR`. A hook that followed it
+/// looked for the socket where no daemon was listening, and could not start one either,
+/// because the lock is in the config directory and was taken.
+#[cfg(target_os = "macos")]
+pub fn system_temp_dir() -> PathBuf {
+    use std::os::unix::ffi::OsStringExt;
+
+    extern "C" {
+        fn confstr(name: i32, buf: *mut std::os::raw::c_char, len: usize) -> usize;
+    }
+    const DARWIN_USER_TEMP_DIR: i32 = 65537;
+    let mut buf = vec![0u8; 1024];
+    // Returns the length including the terminating NUL, or 0 on failure.
+    let len = unsafe { confstr(DARWIN_USER_TEMP_DIR, buf.as_mut_ptr().cast(), buf.len()) };
+    if len < 2 || len > buf.len() {
+        return PathBuf::from("/tmp");
+    }
+    buf.truncate(len - 1);
+    PathBuf::from(std::ffi::OsString::from_vec(buf))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn system_temp_dir() -> PathBuf {
+    PathBuf::from("/tmp")
 }
 
 /// A short, stable, filename-safe key for an arbitrary string.

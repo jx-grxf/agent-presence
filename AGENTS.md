@@ -1,6 +1,6 @@
 # agent-presence
 
-Discord Rich Presence for Claude Code, Codex and T3 Code. One Rust binary (edition 2021, MSRV 1.85) that is both the
+Discord Rich Presence for Claude Code, Codex and T3 Code. One Rust binary (edition 2021, MSRV 1.88) that is both the
 short-lived hook and the long-lived daemon. Runs on macOS, Linux and Windows.
 
 ## Commands

@@ -26,13 +26,16 @@ const FIELD_MAX: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
 pub struct Activity {
-    /// 0 = "Playing". The only type a non-verified app may set over IPC.
+    /// 0 = "Playing". IPC also takes 2 (listening), 3 (watching) and 5 (competing).
     #[serde(rename = "type")]
     pub kind: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub details: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
+    /// Which line the member list shows. Left out, it is the name of the application.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_display_type: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timestamps: Option<Timestamps>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -40,6 +43,9 @@ pub struct Activity {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub buttons: Option<Vec<Button>>,
 }
+
+/// `status_display_type` for the `details` line.
+pub const SHOW_DETAILS: u8 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
 pub struct Timestamps {
@@ -104,6 +110,8 @@ pub struct DiscordClient {
     conn: Option<Transport>,
     /// Last activity we successfully sent, so repeated ticks are no-ops.
     last_sent: Option<Option<Activity>>,
+    /// Discord wants a nonce per command. It only has to be unique on this connection.
+    nonce: u64,
 }
 
 impl DiscordClient {
@@ -112,6 +120,7 @@ impl DiscordClient {
             client_id: client_id.into(),
             conn: None,
             last_sent: None,
+            nonce: 0,
         }
     }
 
@@ -164,14 +173,20 @@ impl DiscordClient {
     /// Push an activity, or `None` to clear the card. Skipped when unchanged.
     pub async fn set_activity(&mut self, activity: Option<Activity>) -> Result<()> {
         let activity = activity.map(Activity::sanitized);
+        // A restarted Discord knows nothing of the card, and an unchanged one sends
+        // nothing that would fail and reveal it.
+        if self.conn.as_mut().is_some_and(|conn| !conn.is_open()) {
+            self.reset();
+        }
         if self.last_sent.as_ref() == Some(&activity) {
             return Ok(());
         }
         self.connect().await?;
 
+        self.nonce += 1;
         let payload = serde_json::json!({
             "cmd": "SET_ACTIVITY",
-            "nonce": uuid::Uuid::new_v4().to_string(),
+            "nonce": self.nonce.to_string(),
             "args": { "pid": std::process::id(), "activity": activity },
         });
 

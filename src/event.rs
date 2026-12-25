@@ -115,6 +115,9 @@ pub enum Activity {
     Reading,
     Researching,
     Delegating,
+    /// Calling a tool of an MCP server. Which one stays off the card: server names can
+    /// give away a client or an employer.
+    UsingTools,
     Compacting,
     AwaitingApproval,
     /// The agent asked the user a question and is waiting for the answer.
@@ -134,6 +137,7 @@ impl Activity {
             Activity::Reading => "Reading code",
             Activity::Researching => "Researching",
             Activity::Delegating => "Delegating to subagents",
+            Activity::UsingTools => "Using tools",
             Activity::Compacting => "Compacting context",
             Activity::AwaitingApproval => "Waiting for approval",
             Activity::AwaitingInput => "Waiting for input",
@@ -189,14 +193,19 @@ impl HookEvent {
             "SessionStart" => EventKind::SessionStart,
             "SessionEnd" => EventKind::SessionEnd,
             "UserPromptSubmit" => EventKind::Activity(Activity::Thinking),
-            "Stop" => EventKind::Activity(Activity::Idle),
+            // Only the first of them fires for a turn that ran to its end.
+            "Stop" | "StopFailure" | "Interrupt" => EventKind::Activity(Activity::Idle),
             "PreToolUse" => EventKind::Activity(classify_tool(tool_name)),
             // Codex names this event directly; Claude Code routes it through Notification.
-            "PermissionRequest" => EventKind::Activity(Activity::AwaitingApproval),
+            "PermissionRequest" => EventKind::Activity(match classify_tool(tool_name) {
+                Activity::AwaitingInput => Activity::AwaitingInput,
+                _ => Activity::AwaitingApproval,
+            }),
+            // Subscribed only for tools that wait for the user, who has now answered.
+            "PostToolUse" => EventKind::Activity(Activity::Thinking),
             "Notification" => match raw["notification_type"].as_str() {
-                Some("permission_prompt") | Some("elicitation_dialog") => {
-                    EventKind::Activity(Activity::AwaitingApproval)
-                }
+                Some("permission_prompt") => EventKind::Activity(Activity::AwaitingApproval),
+                Some("elicitation_dialog") => EventKind::Activity(Activity::AwaitingInput),
                 Some("idle_prompt") => EventKind::Activity(Activity::Idle),
                 _ => EventKind::Ignored,
             },
@@ -237,13 +246,15 @@ impl HookEvent {
 }
 
 fn classify_tool(tool_name: &str) -> Activity {
-    // MCP tools arrive as `mcp__<server>__<tool>`; treat them as generic work.
     match tool_name {
         "Edit" | "Write" | "NotebookEdit" | "MultiEdit" | "apply_patch" => Activity::Editing,
-        "Bash" | "BashOutput" | "shell" | "local_shell" => Activity::RunningCommands,
+        "Bash" | "BashOutput" | "PowerShell" | "shell" | "local_shell" => Activity::RunningCommands,
         "Read" | "Grep" | "Glob" | "read_file" | "LSP" => Activity::Reading,
         "WebSearch" | "WebFetch" | "web_search" => Activity::Researching,
-        "Task" | "Agent" | "Workflow" => Activity::Delegating,
+        "Task" | "Agent" | "Workflow" | "spawn_agent" => Activity::Delegating,
+        "AskUserQuestion" => Activity::AwaitingInput,
+        "ExitPlanMode" => Activity::AwaitingApproval,
+        _ if tool_name.starts_with("mcp__") => Activity::UsingTools,
         _ => Activity::Thinking,
     }
 }
@@ -258,7 +269,9 @@ fn classify_tool(tool_name: &str) -> Activity {
 /// of trying to recognize secrets in free-form text, which never holds up.
 fn extract_target(tool_name: &str, input: &serde_json::Value) -> Option<String> {
     let label = match tool_name {
-        "Bash" | "shell" | "local_shell" => command_label(input["command"].as_str()?)?,
+        "Bash" | "PowerShell" | "shell" | "local_shell" => {
+            command_label(input["command"].as_str()?)?
+        }
         "WebFetch" => host_of(input["url"].as_str()?)?,
         // A search query is prose the user never meant to publish, and it has no safe
         // reduction — there is no "harmless part" of it. The card just says
@@ -292,26 +305,77 @@ fn file_label(raw: &str) -> Option<String> {
     plain_word_of_len(name, 60).map(str::to_owned)
 }
 
+/// Programs whose first argument is a fixed vocabulary, so it names an action. Anywhere
+/// else it is data: `ssh prod-db`, `cd acme-corp`, `echo hunter2`.
+const HAS_SUBCOMMANDS: &[&str] = &[
+    "brew",
+    "cargo",
+    "docker",
+    "dotnet",
+    "gh",
+    "git",
+    "go",
+    "kubectl",
+    "npm",
+    "pip",
+    "swift",
+    "terraform",
+    "uv",
+];
+
 /// `git push origin main 2>&1 | tail -3` → `git push`.
 ///
-/// Only the program and, when it is a plain word, its subcommand survive. Arguments are
+/// Only the program and, for a few known ones, its subcommand survive. Arguments are
 /// dropped wholesale: they are where the tokens, hosts, paths and connection strings
 /// live, and `git push` is what is worth reading on the card anyway.
 fn command_label(command: &str) -> Option<String> {
-    let mut words = command
-        .lines()
-        .next()?
-        .split_whitespace()
-        // Leading `KEY=value` assignments are a common way to hand a secret to a single
-        // command. Step over them to reach the program itself.
-        .skip_while(|w| w.contains('='));
+    let words = leading_words(command.lines().next()?)?;
+    let mut words = words.iter().map(String::as_str);
 
     // Through `file_name`, so `./scripts/deploy.sh` cannot carry the directories above it.
     let program = plain_word(std::path::Path::new(words.next()?).file_name()?.to_str()?)?;
-    Some(match words.next().and_then(plain_word) {
+    let subcommand = words
+        .next()
+        .filter(|_| HAS_SUBCOMMANDS.contains(&program))
+        .and_then(plain_word);
+    Some(match subcommand {
         Some(subcommand) => format!("{program} {subcommand}"),
         None => program.to_string(),
     })
+}
+
+/// The program and its first argument, without the `KEY=value` assignments in front.
+///
+/// Those are a common way to hand a secret to a single command, and a quoted one can
+/// contain spaces, so the words are split the way a shell does it. `None` when a quote
+/// never closes, because then there is no telling where the secret ends.
+fn leading_words(line: &str) -> Option<Vec<String>> {
+    let mut words: Vec<String> = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    let mut chars = line.chars();
+    loop {
+        let c = chars.next();
+        match (c, quote) {
+            (None, Some(_)) => return None,
+            (Some(c), Some(q)) if c == q => quote = None,
+            (Some('\\'), q) if q != Some('\'') => word.extend(chars.next()),
+            (Some(c), Some(_)) => word.push(c),
+            (Some(c @ ('"' | '\'')), None) => quote = Some(c),
+            (Some(c), None) if !c.is_whitespace() => word.push(c),
+            // The end of a word, or of the line.
+            (_, None) => {
+                let assignment = words.is_empty() && word.contains('=');
+                if !word.is_empty() && !assignment {
+                    words.push(std::mem::take(&mut word));
+                }
+                word.clear();
+                if c.is_none() || words.len() == 2 {
+                    return Some(words);
+                }
+            }
+        }
+    }
 }
 
 /// A bare word: letters, digits, `.`, `-`, `_`. Anything else — a path, a flag, a URL, an
@@ -386,6 +450,65 @@ mod tests {
             Some("cargo test"),
             "only the first line"
         );
+    }
+
+    fn activity(event: &str, tool: &str) -> EventKind {
+        let json = format!(
+            r#"{{"hook_event_name":"{event}","session_id":"s","tool_name":"{tool}","tool_input":{{}}}}"#
+        );
+        parse(Agent::Claude, &json).kind
+    }
+
+    #[test]
+    fn a_turn_that_was_cut_short_is_over() {
+        for event in ["Stop", "StopFailure", "Interrupt"] {
+            assert_eq!(
+                activity(event, ""),
+                EventKind::Activity(Activity::Idle),
+                "{event}"
+            );
+        }
+    }
+
+    #[test]
+    fn waiting_for_the_user_is_not_thinking() {
+        for (event, tool, expected) in [
+            ("PreToolUse", "AskUserQuestion", Activity::AwaitingInput),
+            (
+                "PermissionRequest",
+                "AskUserQuestion",
+                Activity::AwaitingInput,
+            ),
+            ("PostToolUse", "AskUserQuestion", Activity::Thinking),
+            ("PreToolUse", "ExitPlanMode", Activity::AwaitingApproval),
+            ("PermissionRequest", "Bash", Activity::AwaitingApproval),
+            ("PreToolUse", "mcp__acme__search", Activity::UsingTools),
+        ] {
+            assert_eq!(
+                activity(event, tool),
+                EventKind::Activity(expected),
+                "{event} {tool}"
+            );
+        }
+        assert!(!Activity::UsingTools.verb().contains("acme"));
+    }
+
+    #[test]
+    fn command_labels_carry_no_data() {
+        for (command, label) in [
+            (
+                r#"DB_PASSWORD="correct horse battery" ./deploy.sh"#,
+                Some("deploy.sh"),
+            ),
+            (r"TOKEN='a b' KEY=c\ d cargo test", Some("cargo test")),
+            (r#"TOKEN="never closed ./deploy.sh"#, None),
+            ("cd acme-corp", Some("cd")),
+            ("ssh prod-db", Some("ssh")),
+            ("echo hunter2", Some("echo")),
+            ("git push origin main", Some("git push")),
+        ] {
+            assert_eq!(command_label(command).as_deref(), label, "{command}");
+        }
     }
 
     /// Everything below is a thing that used to reach Discord verbatim. The assertion
@@ -530,7 +653,7 @@ mod tests {
             Agent::Claude,
             r#"{"hook_event_name":"PreToolUse","session_id":"s","tool_name":"mcp__railway__deploy","tool_input":{}}"#,
         );
-        assert_eq!(e.kind, EventKind::Activity(Activity::Thinking));
+        assert_eq!(e.kind, EventKind::Activity(Activity::UsingTools));
         assert_eq!(e.target, None);
     }
 }

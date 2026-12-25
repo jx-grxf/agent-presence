@@ -76,6 +76,14 @@ mod unix {
     pub struct Listener {
         inner: UnixListener,
         path: std::path::PathBuf,
+        /// Device and inode of our socket file, to tell it from one bound after it.
+        file: Option<(u64, u64)>,
+    }
+
+    fn file_id(path: &Path) -> Option<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        Some((meta.dev(), meta.ino()))
     }
 
     impl Listener {
@@ -97,17 +105,27 @@ mod unix {
             Ok(Self {
                 inner,
                 path: path.to_path_buf(),
+                file: file_id(path),
             })
         }
 
-        pub async fn accept(&self) -> Result<UnixStream> {
+        pub async fn accept(&mut self) -> Result<UnixStream> {
             Ok(self.inner.accept().await?.0)
+        }
+
+        /// Whether a client connecting to the path still ends up here. A listener whose
+        /// file was deleted keeps accepting, but nobody can reach it any more.
+        pub fn is_reachable(&self) -> bool {
+            self.file.is_some() && file_id(&self.path) == self.file
         }
     }
 
     impl Drop for Listener {
         fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.path);
+            // After a rebind the path belongs to the successor.
+            if self.is_reachable() {
+                let _ = std::fs::remove_file(&self.path);
+            }
         }
     }
 
@@ -141,11 +159,27 @@ mod windows {
 
         /// Named pipes need a fresh server instance per client, created before the
         /// current one is handed off so no connection attempt hits a missing pipe.
+        ///
+        /// A failure leaves no instance behind, and the next call starts over with a new
+        /// one, so the caller can simply try again.
         pub async fn accept(&mut self) -> Result<NamedPipeServer> {
+            if self.next.is_none() {
+                self.next = Some(ServerOptions::new().create(&self.name)?);
+            }
+            // Borrowed while waiting, so a cancelled call keeps the instance.
+            let connected = match &self.next {
+                Some(server) => server.connect().await,
+                None => Ok(()),
+            };
             let server = self.next.take().context("listener not initialised")?;
-            server.connect().await?;
-            self.next = Some(ServerOptions::new().create(&self.name)?);
+            connected?;
+            self.next = ServerOptions::new().create(&self.name).ok();
             Ok(server)
+        }
+
+        /// A pipe has no file that could be deleted underneath it.
+        pub fn is_reachable(&self) -> bool {
+            true
         }
     }
 

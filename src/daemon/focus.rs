@@ -50,81 +50,75 @@ pub fn normalize_cwd(raw: &str) -> String {
 #[cfg(target_os = "macos")]
 const T3_BUNDLE_PREFIX: &str = "com.t3tools.t3code";
 
-/// Ask the frontmost terminal what it is showing. Blocking — call from a blocking task.
+/// Ask the frontmost terminal what it is showing. Dropping the future kills whatever
+/// process it is waiting for.
 #[cfg(target_os = "macos")]
-pub fn focused_target() -> Option<FocusHint> {
+pub async fn focused_target() -> Option<FocusHint> {
     // `lsappinfo` reads the frontmost app from Launch Services without an Automation
     // grant, which is what T3 would otherwise cost: an Electron app answers AppleScript
     // only after a second permission prompt.
-    if frontmost_bundle_id().is_some_and(|id| id.starts_with(T3_BUNDLE_PREFIX)) {
+    let front = frontmost_bundle_id().await?;
+    if front.starts_with(T3_BUNDLE_PREFIX) {
         return Some(FocusHint::T3);
     }
+    let (kind, script) = terminal_query(&front)?;
+    let value = capture("osascript", &["-e", script]).await?;
+    FocusHint::parse(&format!("{kind}\t{value}"))
+}
 
-    // Each app is guarded by `is running` so the query never launches anything, and by
-    // `frontmost` so a background terminal cannot claim focus. System Events is
-    // deliberately not used: it would require a second, much broader TCC grant.
-    const SCRIPT: &str = r#"
-if application "Ghostty" is running then
-  tell application "Ghostty"
-    if frontmost then
-      try
-        return "cwd	" & (working directory of focused terminal of selected tab of front window)
-      end try
-    end if
-  end tell
-end if
-if application "iTerm2" is running then
-  tell application "iTerm2"
-    if frontmost then
-      try
-        return "tty	" & (tty of current session of current window)
-      end try
-    end if
-  end tell
-end if
-if application "Terminal" is running then
-  tell application "Terminal"
-    if frontmost then
-      try
-        return "tty	" & (tty of selected tab of front window)
-      end try
-    end if
-  end tell
-end if
-return ""
-"#;
+/// How to ask a terminal for its focused tab, by bundle identifier.
+///
+/// One script per app: AppleScript needs an app's dictionary to compile a script that
+/// mentions it, so a single script for all of them failed wherever one was missing.
+#[cfg(target_os = "macos")]
+fn terminal_query(bundle_id: &str) -> Option<(&'static str, &'static str)> {
+    Some(match bundle_id {
+        "com.mitchellh.ghostty" => (
+            "cwd",
+            r#"tell application "Ghostty" to get working directory of focused terminal of selected tab of front window"#,
+        ),
+        "com.googlecode.iterm2" => (
+            "tty",
+            r#"tell application "iTerm2" to get tty of current session of current window"#,
+        ),
+        "com.apple.Terminal" => (
+            "tty",
+            r#"tell application "Terminal" to get tty of selected tab of front window"#,
+        ),
+        _ => return None,
+    })
+}
 
-    let out = std::process::Command::new("osascript")
-        .args(["-e", SCRIPT])
+/// Run a command and return what it printed, or `None` if it failed.
+#[cfg(target_os = "macos")]
+async fn capture(program: &str, args: &[&str]) -> Option<String> {
+    let out = tokio::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
         .output()
+        .await
         .ok()?;
     if !out.status.success() {
         // Denied Automation permission lands here. Degrading to last-active is the
         // right answer, so this stays at debug level rather than nagging every tick.
         tracing::debug!(
-            "focus query failed: {}",
+            "{program} failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         );
         return None;
     }
-    FocusHint::parse(&String::from_utf8_lossy(&out.stdout))
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 #[cfg(target_os = "macos")]
-fn frontmost_bundle_id() -> Option<String> {
-    let front = std::process::Command::new("lsappinfo")
-        .arg("front")
-        .output()
-        .ok()?;
-    let asn = String::from_utf8_lossy(&front.stdout).trim().to_string();
+async fn frontmost_bundle_id() -> Option<String> {
+    let front = capture("lsappinfo", &["front"]).await?;
+    let asn = front.trim();
     if asn.is_empty() {
         return None;
     }
-    let info = std::process::Command::new("lsappinfo")
-        .args(["info", "-only", "bundleid", &asn])
-        .output()
-        .ok()?;
-    parse_bundle_id(&String::from_utf8_lossy(&info.stdout))
+    parse_bundle_id(&capture("lsappinfo", &["info", "-only", "bundleid", asn]).await?)
 }
 
 /// `"CFBundleIdentifier"="com.t3tools.t3code"` or `bundleID="..."`, depending on the
@@ -139,7 +133,7 @@ fn parse_bundle_id(output: &str) -> Option<String> {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn focused_target() -> Option<FocusHint> {
+pub async fn focused_target() -> Option<FocusHint> {
     None
 }
 
@@ -171,6 +165,54 @@ mod tests {
             Some("com.mitchellh.ghostty".into())
         );
         assert_eq!(parse_bundle_id("    bundleID=[ NULL ]\n"), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_query_that_times_out_leaves_no_process_behind() {
+        use std::time::{Duration, Instant};
+
+        let pid_file = std::env::temp_dir().join(format!("ap-focus-{}", std::process::id()));
+        let script = format!("echo $$ > '{}'; exec sleep 60", pid_file.display());
+        let args = ["-c", script.as_str()];
+        let query = capture("sh", &args);
+        assert!(tokio::time::timeout(Duration::from_secs(2), query)
+            .await
+            .is_err());
+
+        let pid = std::fs::read_to_string(&pid_file).expect("the query started");
+        let _ = std::fs::remove_file(&pid_file);
+        let alive = || {
+            std::process::Command::new("ps")
+                .args(["-p", pid.trim()])
+                .output()
+                .is_ok_and(|out| out.status.success())
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while alive() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!alive(), "the timed-out query is still running");
+    }
+
+    /// Terminal.app is on every Mac, so its script has to compile on every Mac.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_terminal_script_compiles_without_other_terminals() {
+        let (_, script) = terminal_query("com.apple.Terminal").unwrap();
+        let compiled = std::env::temp_dir().join(format!("ap-{}.scpt", std::process::id()));
+        let out = std::process::Command::new("osacompile")
+            .args(["-e", script, "-o"])
+            .arg(&compiled)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file(&compiled);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(terminal_query("com.hnc.Discord").is_none());
     }
 
     #[test]

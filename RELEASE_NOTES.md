@@ -4,6 +4,59 @@ The section matching the tag being built becomes the body of the GitHub release.
 Add a new `## vX.Y.Z` heading before tagging; a tag with no section here still
 releases, it just carries the generated changelog alone.
 
+## v0.5.0
+
+Run `agent-presence install` once after updating to get the new hooks. Codex asks you to
+trust them: run `/hooks` there. Claude Code older than 2.1.335 does not know one of them
+and says at startup that it was skipped; the others work.
+
+**The card could stay dark until a restart.** A daemon that ran out of file descriptors
+stopped listening but kept its lock, so no hook could reach or replace it. It now keeps
+listening. One way to get there is fixed too: window queries that hung were never ended and
+piled up. `status` and `doctor` say when a daemon runs but does not answer, and
+`agent-presence restart` replaces it.
+
+**The card follows the focused window on every Mac.** Without iTerm2 installed the query
+failed each time, also for Ghostty and Terminal.
+
+**The card returns after Discord restarts**, without waiting for the agent to do something
+new.
+
+**Esc and API errors end the activity.** The card used to say `Running commands` for up to
+15 minutes after a turn was cut short.
+
+**More exact activities.** `Waiting for input` when the agent asks you something, `Waiting
+for approval` for a finished plan, `Using tools` for MCP servers, without naming them.
+
+**The member list shows the agent** instead of `Agent`, as long as `detail` is `generic`.
+
+**Privacy**
+
+- `hidden_paths` covers everything below a path, and worktrees of a hidden repository.
+  `~/work/secret` alone used to miss `~/work/secret/api`.
+- At `full`, only programs with fixed subcommands show a second word. `ssh prod-db` is now
+  `ssh`. Part of a quoted password in front of a command could reach the card.
+- Of a model id only the model name is shown, never an account number from a cloud ARN.
+
+**Your files**
+
+- `install` stops at a settings file it cannot read. It used to replace a file that was not
+  valid UTF-8. Symlinks, permissions and other hooks in the same group stay as they are.
+- A typo in `config.toml` no longer resets your settings the next time they are saved.
+
+**Also fixed**
+
+- Worktrees show their own branch.
+- Threads no longer stay on the card after T3 Code quits or stops answering.
+- `update` brings the daemon back the way it ran before, and a daemon started at login
+  checks for updates every day.
+- `stop` no longer gets lost while the daemon is busy, and never signals another process.
+- The hook uses about 40 % less CPU time, and the daemon runs on 2 threads.
+- On Windows, `stop` ends the daemon and a leftover T3 state file no longer keeps it
+  running.
+
+Building from source needs Rust 1.88.
+
 ## v0.4.1
 
 **The elapsed timer no longer restarts with every message in T3 Code.** Claude Code

@@ -31,8 +31,26 @@ impl Sandbox {
     }
 
     fn spawn_daemon(&self) -> Child {
-        Command::new(env!("CARGO_BIN_EXE_agent-presence"))
-            .arg("daemon")
+        let mut daemon = Command::new(env!("CARGO_BIN_EXE_agent-presence"));
+        daemon.arg("daemon");
+        self.spawn(daemon)
+    }
+
+    /// A daemon that may hold only `limit` descriptors, which is how it runs out of them
+    /// without the test having to open hundreds.
+    #[cfg(unix)]
+    fn spawn_daemon_with_descriptors(&self, limit: u32) -> Child {
+        let mut daemon = Command::new("sh");
+        daemon.args([
+            "-c",
+            &format!("ulimit -n {limit}; exec \"$0\" daemon"),
+            env!("CARGO_BIN_EXE_agent-presence"),
+        ]);
+        self.spawn(daemon)
+    }
+
+    fn spawn(&self, mut daemon: Command) -> Child {
+        daemon
             .env("AGENT_PRESENCE_HOME", &self.0)
             // Never reach the T3 Code of whoever runs the tests.
             .env("T3CODE_HOME", std::path::Path::new(&self.0).join("t3"))
@@ -44,6 +62,63 @@ impl Sandbox {
             .stderr(Stdio::inherit())
             .spawn()
             .expect("spawn daemon")
+    }
+
+    #[cfg(unix)]
+    fn socket(&self) -> PathBuf {
+        self.0.join("control.sock")
+    }
+
+    /// Run a command against this sandbox and return what it printed.
+    #[cfg(unix)]
+    fn run(&self, args: &[&str]) -> String {
+        let output = Command::new(env!("CARGO_BIN_EXE_agent-presence"))
+            .args(args)
+            .env("AGENT_PRESENCE_HOME", &self.0)
+            .env("T3CODE_HOME", self.0.join("t3"))
+            .output()
+            .expect("run command");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    /// Report a tool call of the session `id`, as Claude Code would.
+    #[cfg(unix)]
+    fn hook(&self, id: &str) {
+        use std::io::Write;
+
+        let mut hook = Command::new(env!("CARGO_BIN_EXE_agent-presence"))
+            .args(["hook", "--agent", "claude"])
+            .env("AGENT_PRESENCE_HOME", &self.0)
+            .env("T3CODE_HOME", self.0.join("t3"))
+            .env_remove("T3CODE_THREAD_ID")
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("run hook");
+        let payload = serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": id,
+            "cwd": self.0.join(id),
+            "tool_name": "Read",
+        });
+        hook.stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        assert!(hook.wait().unwrap().success());
+    }
+
+    /// Poll `sessions` until the daemon answers it, or give up.
+    #[cfg(unix)]
+    fn answers(&self) -> bool {
+        let deadline = Instant::now() + SETTLE;
+        while Instant::now() < deadline {
+            if self.run(&["sessions"]).contains("no live sessions") {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        false
     }
 }
 
@@ -232,6 +307,223 @@ fn a_live_lock_cannot_be_deleted_or_overwritten() {
     reap(std::slice::from_mut(&mut holder));
     assert!(write.is_err(), "a live PID file must reject writers");
     assert!(delete.is_err(), "a live PID file must reject deletion");
+}
+
+/// A daemon that ran out of descriptors once used to stop listening for good. It kept the
+/// lock, so no hook could start a replacement, and the card stayed dark until a reboot.
+#[cfg(unix)]
+#[test]
+fn running_out_of_descriptors_does_not_silence_the_daemon() {
+    let sandbox = Sandbox::new("fds");
+    let mut daemon = sandbox.spawn_daemon_with_descriptors(24);
+    wait_until_locked(&sandbox, &mut daemon);
+    let answered_before = sandbox.answers();
+
+    let held: Vec<_> = (0..40)
+        .filter_map(|_| std::os::unix::net::UnixStream::connect(sandbox.socket()).ok())
+        .collect();
+    std::thread::sleep(Duration::from_millis(500));
+    let log = std::fs::read_to_string(sandbox.0.join("agent-presence.log")).unwrap_or_default();
+    drop(held);
+
+    let answered_after = sandbox.answers();
+    reap(std::slice::from_mut(&mut daemon));
+
+    assert!(answered_before, "the daemon must answer to begin with");
+    assert!(
+        log.contains("accept failed"),
+        "the test never exhausted the descriptors: {log}"
+    );
+    assert!(answered_after, "the daemon must listen again once it can");
+}
+
+/// The socket lives in the temp directory, which the system cleans up on its own.
+#[cfg(unix)]
+#[test]
+fn a_deleted_control_socket_comes_back() {
+    let sandbox = Sandbox::new("unlinked");
+    let mut daemon = sandbox.spawn_daemon();
+    wait_until_locked(&sandbox, &mut daemon);
+    let answered_before = sandbox.answers();
+
+    std::fs::remove_file(sandbox.socket()).expect("delete the socket");
+    let answered_after = sandbox.answers();
+    reap(std::slice::from_mut(&mut daemon));
+
+    assert!(answered_before, "the daemon must answer to begin with");
+    assert!(answered_after, "the daemon must put its socket back");
+}
+
+/// `status` used to look only at the pid, and called a deaf daemon healthy.
+#[cfg(unix)]
+#[test]
+fn a_daemon_that_does_not_answer_is_reported_as_such() {
+    use std::os::fd::AsRawFd;
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    const LOCK_EX: i32 = 2;
+
+    let sandbox = Sandbox::new("deaf");
+    let path = sandbox.0.join("daemon.pid");
+    std::fs::write(&path, std::process::id().to_string()).unwrap();
+
+    // A pid nobody holds the lock for belongs to some other process by now.
+    let abandoned = sandbox.run(&["status"]);
+    assert!(abandoned.contains("not running"), "{abandoned}");
+    assert!(sandbox.run(&["stop"]).contains("no daemon running"));
+
+    // Alive and locked, but not listening: this test process stands in for the daemon.
+    let lock = std::fs::File::open(&path).unwrap();
+    assert_eq!(unsafe { flock(lock.as_raw_fd(), LOCK_EX) }, 0);
+    for command in ["status", "sessions"] {
+        let output = sandbox.run(&[command]);
+        assert!(output.contains("not answering"), "{command}: {output}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn restart_replaces_the_daemon() {
+    let sandbox = Sandbox::new("restart");
+    let mut daemon = sandbox.spawn_daemon();
+    wait_until_locked(&sandbox, &mut daemon);
+    sandbox.answers();
+    let output = sandbox.run(&["restart"]);
+    let replaced = settle_to(std::slice::from_mut(&mut daemon), 0) == 0;
+    reap(std::slice::from_mut(&mut daemon));
+    sandbox.run(&["stop"]);
+    assert!(replaced && output.contains("daemon running"), "{output}");
+}
+
+/// Just enough of Discord to accept a card.
+#[cfg(unix)]
+mod fake_discord {
+    use std::io::{Read, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::time::{Duration, Instant};
+
+    pub fn accept(listener: &UnixListener, within: Duration) -> Option<UnixStream> {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + within;
+        while Instant::now() < deadline {
+            if let Ok((stream, _)) = listener.accept() {
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                return Some(stream);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        None
+    }
+
+    /// Read one frame and answer it, returning what it said.
+    pub fn answer(stream: &mut UnixStream, reply: &str) -> String {
+        let mut header = [0u8; 8];
+        stream.read_exact(&mut header).unwrap();
+        let mut body = vec![0u8; u32::from_le_bytes(header[4..].try_into().unwrap()) as usize];
+        stream.read_exact(&mut body).unwrap();
+
+        let mut frame = 1u32.to_le_bytes().to_vec();
+        frame.extend((reply.len() as u32).to_le_bytes());
+        frame.extend(reply.as_bytes());
+        stream.write_all(&frame).unwrap();
+        String::from_utf8(body).unwrap()
+    }
+}
+
+/// The card used to stay gone after a Discord restart until the agent did something new,
+/// because an unchanged card is not sent again.
+#[cfg(unix)]
+#[test]
+fn an_unchanged_card_comes_back_after_discord_restarts() {
+    use std::os::unix::net::UnixListener;
+
+    let sandbox = Sandbox::new("discord");
+    std::fs::write(
+        sandbox.0.join("config.toml"),
+        "follow_focus = false\nupdate_check = false\n",
+    )
+    .unwrap();
+    let endpoint = sandbox.0.join("discord-ipc-0");
+    let discord = UnixListener::bind(&endpoint).unwrap();
+
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_agent-presence"));
+    daemon.arg("daemon").env("XDG_RUNTIME_DIR", &sandbox.0);
+    let mut daemon = sandbox.spawn(daemon);
+    wait_until_locked(&sandbox, &mut daemon);
+    sandbox.answers();
+    sandbox.hook("alpha");
+
+    let card = |listener: &UnixListener| {
+        let mut stream = fake_discord::accept(listener, SETTLE)?;
+        fake_discord::answer(&mut stream, r#"{"evt":"READY"}"#);
+        let sent = fake_discord::answer(&mut stream, "{}");
+        Some((stream, sent))
+    };
+    let before = card(&discord);
+    let had_card = before.is_some();
+    // The successor is in place before the old one hangs up. With a gap in between, the
+    // daemon would go on to the next candidate: the Discord of whoever runs the tests.
+    let successor = sandbox.0.join("restarted");
+    let restarted = UnixListener::bind(&successor).unwrap();
+    std::fs::rename(&successor, &endpoint).unwrap();
+    drop(before);
+    drop(discord);
+    let after = card(&restarted);
+    reap(std::slice::from_mut(&mut daemon));
+
+    assert!(had_card, "the card must be up before the restart");
+    let (_, sent) = after.expect("the daemon must notice that Discord restarted");
+    assert!(sent.contains("Claude Code"), "{sent}");
+}
+
+/// A signal that arrived while a tick was busy was lost, and `stop` gave up.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_stop_during_a_focus_query_is_not_lost() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sandbox = Sandbox::new("signal");
+    std::fs::write(sandbox.0.join("config.toml"), "update_check = false\n").unwrap();
+    // The query only runs while the card is on. This stands in for Discord and never
+    // answers, so nothing reaches the real one.
+    let _discord = std::os::unix::net::UnixListener::bind(sandbox.0.join("discord-ipc-0")).unwrap();
+    let marker = sandbox.0.join("querying");
+    let query = sandbox.0.join("lsappinfo");
+    std::fs::write(
+        &query,
+        format!("#!/bin/sh\n: > '{}'\nexec sleep 0.6\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&query, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let path = format!("{}:{}", sandbox.0.display(), std::env::var("PATH").unwrap());
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_agent-presence"));
+    daemon
+        .arg("daemon")
+        .env("PATH", path)
+        .env("XDG_RUNTIME_DIR", &sandbox.0);
+    let mut daemon = sandbox.spawn(daemon);
+    wait_until_locked(&sandbox, &mut daemon);
+    sandbox.answers();
+    // Two sessions, because with one there is nothing to choose and no query.
+    sandbox.hook("alpha");
+    sandbox.hook("beta");
+
+    let deadline = Instant::now() + SETTLE;
+    while !marker.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let queried = marker.exists();
+    let _ = Command::new("kill").arg(daemon.id().to_string()).status();
+    let stopped = settle_to(std::slice::from_mut(&mut daemon), 0) == 0;
+    reap(std::slice::from_mut(&mut daemon));
+
+    assert!(queried, "the daemon never asked for the focused window");
+    assert!(stopped, "the signal was lost");
 }
 
 /// Exercise the public commands against a real daemon, including both agent parsers.

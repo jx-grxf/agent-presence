@@ -6,11 +6,12 @@
 use crate::config::{Config, Detail};
 use crate::daemon::registry::Snapshot;
 use crate::discord::{self, Assets, Button, Timestamps};
+use crate::git::Checkout;
 use globset::GlobSet;
 use std::path::Path;
 
 /// `hidden` is compiled by the caller and reused across ticks — building it here meant
-/// recompiling every glob in the config twice a second, and once per TUI frame.
+/// recompiling every glob in the config every two seconds, and once per TUI frame.
 pub fn build(snapshot: &Snapshot, config: &Config, hidden: &GlobSet) -> discord::Activity {
     let session = &snapshot.primary;
     let detail = effective_detail(session.cwd.as_deref(), config, hidden);
@@ -55,7 +56,7 @@ pub fn build(snapshot: &Snapshot, config: &Config, hidden: &GlobSet) -> discord:
         }
     }
     if config.show_model {
-        if let Some(model) = session.model.as_deref().map(pretty_model) {
+        if let Some(model) = session.model.as_deref().and_then(pretty_model) {
             state = format!("{state} · {model}");
         }
     }
@@ -67,6 +68,10 @@ pub fn build(snapshot: &Snapshot, config: &Config, hidden: &GlobSet) -> discord:
         kind: 0,
         details: Some(details),
         state: Some(state),
+        // "Claude Code" in the member list says more than the application's "Agent". Only
+        // while that line cannot be a project name: far more people see the list than
+        // ever open the card.
+        status_display_type: (detail == Detail::Generic).then_some(discord::SHOW_DETAILS),
         timestamps: Some(Timestamps {
             start: Some(snapshot.oldest_start_unix),
         }),
@@ -106,9 +111,26 @@ const T3_ASSET: &str = "t3";
 /// A hidden path is forced back to `Generic` no matter what `detail` says.
 fn effective_detail(cwd: Option<&str>, config: &Config, hidden: &GlobSet) -> Detail {
     match cwd {
-        Some(path) if hidden.is_match(path) => Detail::Generic,
+        Some(path) if config.detail != Detail::Generic && is_hidden(Path::new(path), hidden) => {
+            Detail::Generic
+        }
         _ => config.detail,
     }
+}
+
+/// Hiding a directory hides everything below it, and every worktree of a repository in
+/// it: those usually live elsewhere, but their name and branch give the project away.
+fn is_hidden(path: &Path, hidden: &GlobSet) -> bool {
+    let covered = |path: &Path| path.ancestors().any(|dir| hidden.is_match(dir));
+    !hidden.is_empty()
+        && (covered(path)
+            || Checkout::containing(path)
+                .and_then(|checkout| checkout.main_root)
+                .is_some_and(|root| covered(&root)))
+}
+
+fn git_branch(cwd: Option<&str>) -> Option<String> {
+    Checkout::containing(Path::new(cwd?))?.branch()
 }
 
 fn project_label(cwd: Option<&str>) -> Option<String> {
@@ -116,25 +138,27 @@ fn project_label(cwd: Option<&str>) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
-/// Read the branch straight from `.git/HEAD` — no subprocess, no repo scan.
-fn git_branch(cwd: Option<&str>) -> Option<String> {
-    let mut dir = Path::new(cwd?);
-    loop {
-        let head = dir.join(".git").join("HEAD");
-        if let Ok(contents) = std::fs::read_to_string(&head) {
-            let branch = contents
-                .trim()
-                .strip_prefix("ref: refs/heads/")?
-                .to_string();
-            return (!branch.is_empty()).then_some(branch);
-        }
-        dir = dir.parent()?;
-    }
+/// The model's own name out of what a provider calls it, or `None` if there is none.
+///
+/// Gateways and clouds put more into this field: `anthropic/…` prefixes, `[1m]` for the
+/// long context, and on Bedrock an ARN with the account number in it.
+fn model_name(raw: &str) -> Option<&str> {
+    let name = match raw.rfind("claude-") {
+        Some(at) => &raw[at + "claude-".len()..],
+        None if raw.starts_with("arn:") => return None,
+        None => raw.rsplit('/').next()?,
+    };
+    let end = name
+        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ')))
+        .unwrap_or(name.len());
+    let name = name[..end].trim();
+    let name = name.strip_suffix("-v1").unwrap_or(name);
+    (!name.is_empty() && name.len() <= 40).then_some(name)
 }
 
 /// `claude-opus-4-8` → `Opus 4.8`; `gpt-5-codex` → `GPT 5 Codex`.
-fn pretty_model(raw: &str) -> String {
-    let cleaned = raw.strip_prefix("claude-").unwrap_or(raw);
+fn pretty_model(raw: &str) -> Option<String> {
+    let cleaned = model_name(raw)?;
     // Drop dated suffixes like `-20251001`.
     let parts: Vec<&str> = cleaned
         .split('-')
@@ -167,11 +191,11 @@ fn pretty_model(raw: &str) -> String {
         .join(" ");
 
     let version: Vec<&str> = version.iter().copied().filter(|v| v.len() < 5).collect();
-    if version.is_empty() {
+    Some(if version.is_empty() {
         name
     } else {
         format!("{name} {}", version.join("."))
-    }
+    })
 }
 
 #[cfg(test)]
@@ -221,6 +245,88 @@ mod tests {
         );
         assert_eq!(a.details.as_deref(), Some("Claude Code"));
         assert_eq!(a.state.as_deref(), Some("Editing code · Opus 4.8"));
+    }
+
+    #[test]
+    fn the_member_list_never_shows_a_project() {
+        let shown = |config: &Config| {
+            build(&snapshot("/w/secret", 0), config, &hidden(config)).status_display_type
+        };
+        assert_eq!(shown(&Config::default()), Some(discord::SHOW_DETAILS));
+        assert_eq!(shown(&hiding(&[])), None);
+        assert_eq!(shown(&hiding(&["/w/secret"])), Some(discord::SHOW_DETAILS));
+    }
+
+    fn hiding(patterns: &[&str]) -> Config {
+        Config {
+            detail: Detail::Full,
+            hidden_paths: patterns.iter().map(|p| p.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn is_generic(cwd: &str, config: &Config) -> bool {
+        build(&snapshot(cwd, 0), config, &hidden(config))
+            .details
+            .as_deref()
+            == Some("Claude Code")
+    }
+
+    #[test]
+    fn hiding_a_directory_covers_it_and_everything_below() {
+        for pattern in ["/w/secret", "/w/secret/", "/w/secret/**"] {
+            let config = hiding(&[pattern]);
+            assert!(is_generic("/w/secret", &config), "{pattern}");
+            assert!(is_generic("/w/secret/api/src", &config), "{pattern}");
+            assert!(!is_generic("/w/secretary", &config), "{pattern}");
+            assert!(!is_generic("/w", &config), "{pattern}");
+        }
+    }
+
+    #[test]
+    fn a_worktree_shows_its_own_branch_and_is_hidden_with_its_repository() {
+        let dir = std::env::temp_dir().join(format!("ap-worktree-{}", std::process::id()));
+        let git_dir = dir.join("repo/.git/worktrees/wt");
+        let worktree = dir.join("elsewhere/wt");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(dir.join("repo/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/feature\n").unwrap();
+        std::fs::write(git_dir.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", git_dir.display()),
+        )
+        .unwrap();
+
+        let cwd = worktree.to_str().unwrap();
+        let open = hiding(&[]);
+        let shown = build(&snapshot(cwd, 0), &open, &hidden(&open)).details;
+        let hides = is_generic(cwd, &hiding(&[dir.join("repo").to_str().unwrap()]));
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert_eq!(shown.as_deref(), Some("wt · feature"));
+        assert!(hides, "hiding the repository must hide its worktrees");
+    }
+
+    #[test]
+    fn only_the_model_name_leaves_the_machine() {
+        for (raw, shown) in [
+            ("claude-opus-4-8[1m]", Some("Opus 4.8")),
+            ("anthropic/claude-opus-4-8", Some("Opus 4.8")),
+            ("us.anthropic.claude-opus-4-8-20260101-v1:0", Some("Opus 4.8")),
+            ("openai/gpt-5-codex", Some("GPT 5 Codex")),
+            (
+                "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-opus-4-8-v1:0",
+                Some("Opus 4.8"),
+            ),
+            (
+                "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/ab12cd",
+                None,
+            ),
+        ] {
+            assert_eq!(pretty_model(raw).as_deref(), shown, "{raw}");
+        }
     }
 
     #[test]
@@ -278,12 +384,12 @@ mod tests {
 
     #[test]
     fn model_names_are_humanised() {
-        assert_eq!(pretty_model("claude-opus-4-8"), "Opus 4.8");
-        assert_eq!(pretty_model("claude-sonnet-5"), "Sonnet 5");
-        assert_eq!(pretty_model("gpt-5-codex"), "GPT 5 Codex");
+        assert_eq!(pretty_model("claude-opus-4-8").as_deref(), Some("Opus 4.8"));
+        assert_eq!(pretty_model("claude-sonnet-5").as_deref(), Some("Sonnet 5"));
+        assert_eq!(pretty_model("gpt-5-codex").as_deref(), Some("GPT 5 Codex"));
         assert_eq!(
-            pretty_model("claude-haiku-4-5-20251001"),
-            "Haiku 4.5",
+            pretty_model("claude-haiku-4-5-20251001").as_deref(),
+            Some("Haiku 4.5"),
             "date suffix dropped"
         );
     }
